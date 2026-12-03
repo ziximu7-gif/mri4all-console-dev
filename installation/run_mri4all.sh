@@ -1,5 +1,8 @@
-#!/bin/bash
-source /opt/mri4all/env/bin/activate
-cd /opt/mri4all/console
-python run_ui.py
-gnome-session-quit --logout --force
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+sudo -v
+
+exec uv run --locked python run_ui.py

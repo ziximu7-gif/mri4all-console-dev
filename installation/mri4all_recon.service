@@ -7,7 +7,7 @@ Requires=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/mri4all/console
-ExecStart=/opt/mri4all/env/bin/python /opt/mri4all/console/run_recon.py
+ExecStart=/opt/mri4all/console/.venv/bin/python -u /opt/mri4all/console/run_recon.py
 Restart=on-failure
 RestartSec=3
 User=mri4all

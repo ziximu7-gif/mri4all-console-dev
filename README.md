@@ -1,12 +1,87 @@
-# MRI4ALL Console
+# MRI4ALL Console Development
+An extended version of the open-source [MRI4ALL Console](https://github.com/mri4all/console), focusing on spatial scan planning, MRI simulation, modern reconstruction algorithms, and future RFSoC-based hardware integration.
 
-This repository contains the console software for the Zeugmatron Z1 MRI scanner that was developed during the MRI4ALL Hackathon 2023. The software has been built solely using open-source components. It runs under the Ubuntu 22.04 operating system and has been written in Python 3 using PyQt5 for the graphical user interface. A development environment with  automatic installation is provided. Installation instructions are provided in the [Wiki](https://github.com/mri4all/console/wiki).
+## Main Improvements
+### Scan Planning
+- Three-plane Localizer imaging (Axial, Coronal, and Sagittal).
+- Interactive 3D FOV positioning, resizing, and rotation.
+- Geometry-aware sequence generation and phantom simulation.
 
-![Screenshot from 2024-02-22 21-09-10](https://github.com/mri4all/console/assets/35747793/2da37f29-bd7a-491e-81ea-2f57ce5ae4b2)
+### Image Reconstruction
+- Integration of [MRpro](https://github.com/PTB-MR/mrpro) as the new reconstruction engine.
+- ISMRMRD compatibility adapters for simulated 3D GRE and Localizer data.
+- Improved DICOM UID generation and file metadata.
 
+### Development Environment
+- Migration from pip-based dependency management to uv.
+- Reproducible Python and Julia environments.
+- [KomaMRI](https://github.com/JuliaHealth/KomaMRI.jl) environment for future Bloch simulation.
 
-## Software Overview and Platform Architecture
+## Development Status
+| Feature | Status |
+|---|---|
+| Three-plane Localizer | Implemented |
+| 3D spatial scan planning | Implemented |
+| MRpro 3D GRE reconstruction | Numerically validated |
+| MRpro Localizer reconstruction | Integrated; visual validation pending |
+| KomaMRI integration | In progress |
+| DICOM spatial geometry | In progress |
+| T510 RFSoC acquisition | Planned |
+| Multi-channel reconstruction | Planned |
 
-The <a href="https://www.youtube.com/embed/8GNmocJP-14" target="_blank">video below</a> provides an overview & demo of the MRI4ALL Console Software. It also gives a brief introduction to the underlying software architecture and explains how custom sequences and reconstruction techniques can be integrated.
+## Installation
+### Prerequisites
+- Ubuntu Linux
+- Git
+- [uv](https://docs.astral.sh/uv/getting-started/installation/)
+- [Juliaup](https://julialang.org/install/)
+- Required Linux system libraries
 
-[![Overview of the MRI4ALL Console Software](https://img.youtube.com/vi/8GNmocJP-14/0.jpg)](https://www.youtube.com/watch?v=8GNmocJP-14)
+### Clone the Repository
+```bash
+sudo mkdir -p /opt/mri4all
+sudo chown "$(id -u):$(id -g)" /opt/mri4all
+
+git clone -b feature/localizer-planning \
+    https://github.com/ziximu7-gif/mri4all-console-dev.git \
+    /opt/mri4all/console
+
+cd /opt/mri4all/console
+```
+
+### Set Up the Environment
+```bash
+bash installation/setup_env.sh
+```
+
+Python and Julia dependencies are restored from their respective lockfiles (`uv.lock` and `Manifest.toml`).
+
+### Set Up Background Services
+```bash
+bash installation/setup_services.sh
+```
+
+## Launch
+```bash
+bash installation/run_mri4all.sh
+```
+
+The GUI automatically manages the acquisition and reconstruction services.
+
+To manually stop the background services after closing the GUI:
+
+```bash
+sudo systemctl stop mri4all_acq mri4all_recon
+```
+
+## Technology Stack
+- Python 3.11 / PyQt5 / uv
+- Pulseq / PyPulseq
+- ISMRMRD
+- MRpro / PyTorch
+- Julia / KomaMRI
+- DICOM / pydicom
+
+## License
+This project is derived from [MRI4ALL Console](https://github.com/mri4all/console) and retains the GNU General Public License v3.0.
+This software is under active development and is intended for research purposes only.

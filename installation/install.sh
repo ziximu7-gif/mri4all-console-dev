@@ -1,4 +1,5 @@
 #!/bin/bash
+# Legacy upstream Vagrant installer. For uv-based development, use setup_env.sh and setup_services.sh instead.
 set -euo pipefail
 
 MRI4ALL_BASE=/opt/mri4all
