@@ -6,7 +6,7 @@ Functions use meta information from the scan json to populate DICOM tags
 import numpy as np
 import os
 from pydicom.uid import generate_uid
-from pydicom.uid import UID
+from pydicom.uid import MRImageStorage, PYDICOM_IMPLEMENTATION_UID
 from pydicom.uid import ImplicitVRLittleEndian
 import datetime
 from pydicom.dataset import FileDataset, FileMetaDataset
@@ -83,7 +83,7 @@ def write_dicom(
         )
         dicom_dataset.file_meta.TransferSyntaxUID = ImplicitVRLittleEndian
         dicom_file_path = os.path.join(folder, dicom_filename)
-        dicom_dataset.save_as(dicom_file_path)
+        dicom_dataset.save_as(dicom_file_path, enforce_file_format=True)
         instance_counter = instance_counter + 1
 
     result = ResultItem()
@@ -201,10 +201,10 @@ def set_dicom_header(StudyInstanceUID, SeriesInstanceUID, instance_num, task):
     """
 
     file_meta = FileMetaDataset()
-    SOPInstanceUID = UID(SeriesInstanceUID + "." + str(instance_num))
-    file_meta.MediaStorageSOPClassUID = StudyInstanceUID
+    SOPInstanceUID = generate_uid()
+    file_meta.MediaStorageSOPClassUID = MRImageStorage
     file_meta.MediaStorageSOPInstanceUID = SOPInstanceUID
-    file_meta.ImplementationClassUID = UID("1.2.3.4")
+    file_meta.ImplementationClassUID = PYDICOM_IMPLEMENTATION_UID
     SeriesNumber = task.scan_number
     dicom_filename = "Series_" + str(SeriesNumber) + "#" + str(instance_num) + ".dcm"
     dicom_dataset = FileDataset(
@@ -214,7 +214,7 @@ def set_dicom_header(StudyInstanceUID, SeriesInstanceUID, instance_num, task):
     dicom_dataset.ProtocolName = task.protocol_name
     dicom_dataset.SequenceName = task.sequence
     dicom_dataset.SeriesInstanceUID = SeriesInstanceUID
-    dicom_dataset.SOPClassUID = StudyInstanceUID
+    dicom_dataset.SOPClassUID = MRImageStorage
     dicom_dataset.SOPInstanceUID = SOPInstanceUID
     dicom_dataset.InstanceNumber = instance_num
 
@@ -343,7 +343,5 @@ def set_misc_information(dicom_dataset):
     dicom_dataset.BitsAllocated = 16
     dicom_dataset.BitsStored = 16
     dicom_dataset.HighBit = 15
-    dicom_dataset.is_little_endian = True
-    dicom_dataset.is_implicit_VR = True
     dicom_dataset.SpecificCharacterSet = "ISO_IR 100"
     return dicom_dataset

@@ -472,6 +472,11 @@ class SequenceSE_2D(PulseqSequence, registry_key=Path(__file__).stem):
                 f"Saved {orientation} raw data to {filename}"
             )
 
+        scan_task.other["localizer_acquisition_source"] = (
+            "mri4all_simulation" if hardware_simulation else "hardware"
+        )
+        scan_task.adjustment.rf.larmor_frequency = float(cfg.LARMOR_FREQ)
+
         log.info("Done running localizer sequence")
 
         return True

@@ -59,8 +59,7 @@ def run_reconstruction(folder: str, task: ScanTask) -> bool:
 
     if task.processing.recon_mode == "localizer2d":
         log.info("Running 3-plane Localizer reconstruction")
-        run_reconstruction_localizer2d(folder, task)
-        return True
+        return run_reconstruction_localizer2d(folder, task)
 
     if task.processing.trajectory == "cartesian":
         log.info("Running Cartesian reconstruction")
@@ -616,16 +615,12 @@ def run_reconstruction_localizer2d(
             f"{kspace.shape}"
         )
 
-        # ---------------------------------------------
-        # 2D FFT
-        # ---------------------------------------------
+        # Localizer has one production engine: MRpro.
+        from recon.mrpro_recon.cartesian2d import reconstruct_localizer_plane
 
-        image = np.fft.fftshift(
-            np.fft.fft2(
-                np.fft.fftshift(
-                    kspace
-                )
-            )
+        log.info(f"Running MRpro 2D Localizer reconstruction: {orientation}")
+        image, kspace = reconstruct_localizer_plane(
+            folder, task.model_dump(), orientation, kspace
         )
 
         log.info(
@@ -678,8 +673,9 @@ def run_reconstruction_localizer2d(
             f"Finished {orientation} localizer"
         )
 
+    task.other["reconstruction_engine"] = "mrpro"
     log.info(
-        "Finished 3-plane Localizer reconstruction"
+        "Finished MRpro 3-plane Localizer reconstruction"
     )
 
     return True

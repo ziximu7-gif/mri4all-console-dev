@@ -3,9 +3,9 @@
 from pathlib import Path
 
 import numpy as np
-from mrpro.data import KData
-from mrpro.data.traj_calculators import KTrajectoryCartesian
-from mrpro.operators import FastFourierOp
+from recon.mrpro_recon.engine import (
+    load_cartesian_mrd, reconstruct_cartesian_coilwise,
+)
 
 
 def reconstruct_legacy_gre(filename: str | Path) -> tuple[np.ndarray, np.ndarray]:
@@ -15,7 +15,7 @@ def reconstruct_legacy_gre(filename: str | Path) -> tuple[np.ndarray, np.ndarray
     normalization and empirical phase ramp deliberately reproduce basic3d.
     These corrections must not be blindly applied to general ISMRMRD files.
     """
-    kdata = KData.from_file(str(filename), KTrajectoryCartesian())
+    kdata = load_cartesian_mrd(filename)
     enc = kdata.header.encoding_matrix
     rec = kdata.header.recon_matrix
     nz, ny, nx = int(enc.z), int(enc.y), int(enc.x)
@@ -25,12 +25,7 @@ def reconstruct_legacy_gre(filename: str | Path) -> tuple[np.ndarray, np.ndarray
         raise ValueError("Unsupported reconstruction matrix")
 
     kspace = kdata.data[0, 0].cpu().numpy().transpose(2, 1, 0).conj()
-    fft = FastFourierOp(
-        dim=(-3, -2, -1),
-        recon_matrix=rec,
-        encoding_matrix=enc,
-    )
-    (image,) = fft.H(kdata.data)
+    image = reconstruct_cartesian_coilwise(kdata)
     result = image[0, 0].cpu().numpy().transpose(2, 1, 0).conj()
     result = result * np.sqrt(nx * ny * nz)
     indices = np.arange(nx // 4, 3 * nx // 4)

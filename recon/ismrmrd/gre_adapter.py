@@ -10,9 +10,9 @@ without validating their acquisition conventions and physical geometry.
 import json
 from pathlib import Path
 
-import ismrmrd
-import ismrmrd.xsd
 import numpy as np
+
+from recon.ismrmrd.cartesian_writer import write_cartesian_mrd
 
 from recon.recon_utils.cartesian_translation import apply_cartesian_center_translation
 
@@ -133,37 +133,6 @@ def export_legacy_gre(folder: str | Path, outfile: str | Path) -> Path:
     if outfile.exists():
         raise FileExistsError(f"Choose a new output file: {outfile}")
 
-    # This compatibility dataset is expressed in a centered logical XYZ frame.
-    # The scanner-space orientation and position remain in scan.json and are
-    # used by MRI4ALL DICOM export, not inferred as patient coordinates here.
-    # Dwell is nominal, not measured hardware dwell.
-    header = f"""
-<ismrmrdHeader xmlns="http://www.ismrm.org/ISMRMRD">
-  <acquisitionSystemInformation>
-    <receiverChannels>1</receiverChannels>
-  </acquisitionSystemInformation>
-  <experimentalConditions>
-    <H1resonanceFrequency_Hz>{frequency}</H1resonanceFrequency_Hz>
-  </experimentalConditions>
-  <encoding>
-    <encodedSpace>
-      <matrixSize><x>{nx}</x><y>{ny}</y><z>{nz}</z></matrixSize>
-      <fieldOfView_mm><x>{2*fx}</x><y>{fy}</y><z>{fz}</z></fieldOfView_mm>
-    </encodedSpace>
-    <reconSpace>
-      <matrixSize><x>{nx//2}</x><y>{ny}</y><z>{nz}</z></matrixSize>
-      <fieldOfView_mm><x>{fx}</x><y>{fy}</y><z>{fz}</z></fieldOfView_mm>
-    </reconSpace>
-    <encodingLimits>
-      <kspace_encoding_step_1><minimum>0</minimum><maximum>{ny-1}</maximum><center>{ny//2}</center></kspace_encoding_step_1>
-      <kspace_encoding_step_2><minimum>0</minimum><maximum>{nz-1}</maximum><center>{nz//2}</center></kspace_encoding_step_2>
-    </encodingLimits>
-    <trajectory>cartesian</trajectory>
-  </encoding>
-</ismrmrdHeader>
-""".strip()
-    ismrmrd.xsd.CreateFromDocument(header)
-
     # Preserve MRI4ALL's acquisition convention and the planning center ramp.
     # Do this before conversion to the ISMRMRD/MRpro complex convention.
     ky = (ny - ny // 2 - order[:, 0]) % ny
@@ -178,26 +147,14 @@ def export_legacy_gre(folder: str | Path, outfile: str | Path) -> Path:
         )
         lines = grid[:, ky, kz].T
 
-    dataset = ismrmrd.Dataset(str(outfile), "dataset", True)
-    try:
-        dataset.write_xml_header(header)
-        for i in range(len(order)):
-            acq = ismrmrd.Acquisition()
-            acq.resize(nx, 1)
-            acq.version = 1
-            acq.available_channels = 1
-            acq.channel_mask[0] = 1
-            acq.scan_counter = i
-            acq.center_sample = nx // 2
-            acq.sample_time_us = dwell_us
-            acq.idx.kspace_encode_step_1 = int(ky[i])
-            acq.idx.kspace_encode_step_2 = int(kz[i])
-            acq.idx.slice = 0
-            acq.read_dir[0] = 1
-            acq.phase_dir[1] = 1
-            acq.slice_dir[2] = 1
-            acq.data[0, :] = lines[i].conj()
-            dataset.append_acquisition(acq)
-    finally:
-        dataset.close()
-    return outfile
+    return write_cartesian_mrd(
+        outfile,
+        data=lines[:, None, :].conj(),
+        ky=ky, kz=kz,
+        encoding_matrix=(nz, ny, nx),
+        recon_matrix=(nz, ny, nx // 2),
+        encoded_fov_mm=(fz, fy, 2 * fx),
+        recon_fov_mm=(fz, fy, fx),
+        sample_time_us=dwell_us,
+        resonance_hz=frequency,
+    )
