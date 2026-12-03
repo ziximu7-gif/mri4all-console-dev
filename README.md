@@ -82,6 +82,21 @@ sudo systemctl stop mri4all_acq mri4all_recon
 - Julia / KomaMRI
 - DICOM / pydicom
 
+### Enable Simulation Mode
+For development without physical MRI hardware, enable simulation before launching the console:
+
+```bash
+uv run --locked python - <<'PY'
+from common.config import Configuration
+
+cfg = Configuration.load_from_file()
+cfg.hardware_simulation = "True"
+cfg.save_to_file()
+PY
+```
+
+The current MRpro GRE and Localizer adapters are intended for simulated acquisition data.
+
 ## License
 This project is derived from [MRI4ALL Console](https://github.com/mri4all/console) and retains the GNU General Public License v3.0.
 This software is under active development and is intended for research purposes only.
