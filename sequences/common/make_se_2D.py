@@ -5,6 +5,7 @@ import pypulseq as pp  # type: ignore
 import external.seq.adjustments_acq.config as cfg
 
 from sequences.common import view_traj
+from sequences.common.gradient_transform import add_gradient_block
 import common.logger as logger
 from common.geometry import (
     cm_to_m,
@@ -41,6 +42,33 @@ def pypulseq_se2D(
     TE = inputs["TE"] / 1000
     num_averages = inputs["NSA"]
     Orientation = inputs["Orientation"]
+    # An explicit logical frame opts into the Phase B1 off-line
+    # oblique Pulseq path. Absence preserves legacy behaviour.
+    raw_logical_to_scanner = inputs.get("logical_to_scanner")
+    logical_to_scanner = None
+    if raw_logical_to_scanner is not None:
+        try:
+            logical_to_scanner = np.asarray(
+                raw_logical_to_scanner, dtype=float
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "logical_to_scanner must be a numeric 3x3 matrix"
+            ) from exc
+        if (
+            logical_to_scanner.shape != (3, 3)
+            or not np.all(np.isfinite(logical_to_scanner))
+        ):
+            raise ValueError("logical_to_scanner must be a finite 3x3 matrix")
+        if not np.allclose(
+            logical_to_scanner.T @ logical_to_scanner,
+            np.eye(3), rtol=0, atol=1e-10,
+        ) or not np.isclose(
+            abs(np.linalg.det(logical_to_scanner)),
+            1.0, rtol=0, atol=1e-10,
+        ):
+            raise ValueError("logical_to_scanner must be orthogonal")
+
     fov = cm_to_m(
         inputs["FOV"]
     )
@@ -64,6 +92,12 @@ def pypulseq_se2D(
     else:
         slice_thickness = None
 
+    if logical_to_scanner is not None and not slice_selective:
+        raise ValueError(
+            "Oblique Localizer requires slice-selective excitation "
+            "(Slice_Thickness)"
+        )
+
     Nx = inputs["Base_Resolution"]
     BW = inputs["BW"]
     visualize = inputs["view_traj"]
@@ -76,11 +110,15 @@ def pypulseq_se2D(
     adc_dwell = 1 / BW
     adc_duration = Nx * adc_dwell  # 6.4e-3
 
-    ch0, ch1, ch2 = (
-        orientation_channels(
-            Orientation
-        )
-    )
+    # Validate the conventional orientation name even when planned.
+    legacy_channels = orientation_channels(Orientation)
+    if logical_to_scanner is None:
+        ch0, ch1, ch2 = legacy_channels
+    else:
+        # Planned events are authored in logical read/phase/slice axes.
+        # The provided matrix already includes the orientation mapping:
+        # M = R_box @ orientation_encoding_matrix(Orientation).
+        ch0, ch1, ch2 = "x", "y", "z"
 
     # ======
     # INITIATE SEQUENCE
@@ -113,6 +151,35 @@ def pypulseq_se2D(
         rf_raster_time=1e-6,
         adc_dead_time=10e-6,
     )
+
+    def add_imaging_block(*events):
+        """Preserve legacy blocks; transform only opted-in gradients.
+
+        RF/ADC/delay events remain scalar events. Every imaging-gradient
+        block, including slice selection and spoiling, uses the SAME
+        logical-to-scanner matrix when planned.
+        """
+        if logical_to_scanner is None:
+            seq.add_block(*events)
+            return
+        gradients = [
+            event for event in events
+            if event.type in ("grad", "trap")
+        ]
+        if not gradients:
+            seq.add_block(*events)
+            return
+        extras = [
+            event for event in events
+            if event.type not in ("grad", "trap")
+        ]
+        add_gradient_block(
+            seq=seq,
+            gradients=gradients,
+            logical_to_scanner=logical_to_scanner,
+            system=system,
+            extra_events=extras,
+        )
 
     # ======
     # CREATE EVENTS
@@ -353,12 +420,12 @@ def pypulseq_se2D(
             # rf_inc = divmod(rf_inc + rf_spoiling_inc, 360.0)[1]
             # rf_phase = divmod(rf_phase + rf_inc, 360.0)[1]
             if slice_selective:
-                seq.add_block(
+                add_imaging_block(
                     rf1,
                     g_slice,
                 )
             else:
-                seq.add_block(
+                add_imaging_block(
                     rf1
                 )
             gy_pre = pp.make_trapezoid(
@@ -368,29 +435,47 @@ def pypulseq_se2D(
                 system=system,
             )
             if slice_selective:
-                seq.add_block(
+                add_imaging_block(
                     gx_pre,
                     gy_pre,
                     g_slice_rephase,
                 )
             else:
-                seq.add_block(
+                add_imaging_block(
                     gx_pre,
                     gy_pre,
                 )
-            seq.add_block(pp.make_delay(tau1))
-            seq.add_block(rf2)
-            seq.add_block(pp.make_delay(tau2))
-            seq.add_block(gx, adc)
-            gy_pre.amplitude = -gy_pre.amplitude
-            seq.add_block(gx_spoil, gy_pre)  # TODO: Figure if we need spoiling
-            seq.add_block(pp.make_delay(delay_TR))
+            add_imaging_block(pp.make_delay(tau1))
+            add_imaging_block(rf2)
+            add_imaging_block(pp.make_delay(tau2))
+            add_imaging_block(gx, adc)
+            if logical_to_scanner is None:
+                # Preserve the legacy event mutation byte-for-byte.
+                gy_pre.amplitude = -gy_pre.amplitude
+            else:
+                # A fresh opposite-area trapezoid is essential here:
+                # flipping amplitude alone leaves area/flat_area stale,
+                # which can corrupt the rotated physical gradient.
+                gy_pre = pp.make_trapezoid(
+                    channel=ch1,
+                    area=-phase_areas[i],
+                    duration=pp.calc_duration(gx_pre),
+                    system=system,
+                )
+            add_imaging_block(gx_spoil, gy_pre)  # TODO: Figure if we need spoiling
+            add_imaging_block(pp.make_delay(delay_TR))
 
-    # Check whether the timing of the sequence is correct
-    if check_timing:
+    # The planned path must NEVER write a sequence with known timing
+    # errors, even if the caller requested check_timing=False.
+    # The legacy path retains its established behaviour.
+    if check_timing or logical_to_scanner is not None:
         ok, error_report = seq.check_timing()
         if ok:
             log.info("Timing check passed successfully")
+        elif logical_to_scanner is not None:
+            for error in error_report:
+                log.error("Oblique Localizer timing: %s", error)
+            return False
         else:
             log.info("Timing check failed. Error listing follows:")
             [print(e) for e in error_report]

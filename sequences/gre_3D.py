@@ -1543,6 +1543,15 @@ class SequenceGRE_3D(PulseqSequence, registry_key=Path(__file__).stem):
             cfg.LARMOR_FREQ
         )
 
+        # Acquisition provenance is not a reconstruction backend selector.
+        scan_task.other["gre_acquisition_source"] = (
+            "mri4all_simulation" if hardware_simulation else "hardware"
+        )
+        scan_task.other["gre_simulation_model"] = (
+            ("geometry_aware" if sim_context is not None else "legacy_phantom")
+            if hardware_simulation else None
+        )
+
         log.info(
             "Done running sequence "
             + self.get_name()

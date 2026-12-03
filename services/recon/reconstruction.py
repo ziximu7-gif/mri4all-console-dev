@@ -48,8 +48,7 @@ def run_reconstruction(folder: str, task: ScanTask) -> bool:
 
     if task.processing.recon_mode == "basic3d":
         log.info("Running Basic 3D reconstruction")
-        run_reconstruction_basic3d(folder, task)
-        return True
+        return run_reconstruction_basic3d(folder, task)
 
     if task.processing.recon_mode == "b0_map":
         log.info("Running B0 map reconstruction")
@@ -79,6 +78,26 @@ def run_reconstruction_basic3d(folder: str, task: ScanTask) -> bool:
         )
         return False
 
+    # GRE has exactly one production reconstruction engine: MRpro.
+    if task.sequence == "gre_3D":
+        if task.other.get("gre_acquisition_source") != "mri4all_simulation":
+            raise ValueError("MRpro GRE currently requires MRI4ALL simulation data")
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from recon.ismrmrd.gre_adapter import export_legacy_gre
+        from recon.mrpro_recon.cartesian3d import reconstruct_legacy_gre
+
+        log.info("Running MRpro 3D GRE reconstruction (ISMRMRD compatibility)")
+        with TemporaryDirectory(prefix="mri4all_mrpro_") as workdir:
+            filename = export_legacy_gre(folder, Path(workdir) / "legacy_gre_compat.h5")
+            fft, kSpace = reconstruct_legacy_gre(filename)
+        task.other["reconstruction_engine"] = "mrpro"
+        result = _write_basic3d_results(folder, task, fft, kSpace, (kSpace.size,))
+        if result:
+            log.info("MRpro 3D GRE reconstruction completed")
+        return result
+
+    # Other basic3d sequence types have not yet been migrated.
     order = np.load(
         folder + "/" + mri4all_taskdata.RAWDATA + "/" + mri4all_scanfiles.PE_ORDER
     )
@@ -135,7 +154,12 @@ def run_reconstruction_basic3d(folder: str, task: ScanTask) -> bool:
     fft = images[0]
     kSpace = kspaces[0]
 
-    log.info(f"Readout size = {kData.shape}")
+    return _write_basic3d_results(folder, task, fft, kSpace, kData.shape)
+
+
+def _write_basic3d_results(folder: str, task: ScanTask, fft, kSpace, readout_shape) -> bool:
+    """Shared result formatting; no Fourier reconstruction in this function."""
+    log.info(f"Readout size = {readout_shape}")
     log.info(f"Matrix size = {kSpace.shape}")
     log.info(f"FFT shape = {fft.shape}")
     log.info(f"FFT abs min = {np.min(np.abs(fft))}")
