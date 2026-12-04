@@ -10,13 +10,16 @@ import argparse
 import hashlib
 import json
 import math
+from collections.abc import Mapping
+from numbers import Real
 from pathlib import Path
 import re
 import sys
 import tempfile
+from uuid import uuid4
 
-from .registry import ImportRejected, inspect_file, read_bytes
-from .soft_delay import describe, materialize
+from .registry import ImportRejected, inspect_file, jsonable, read_bytes
+from .soft_delay import describe, materialize, parse_overrides, select_values
 from .trajectory import audit_file
 
 SCHEMA_VERSION = 1
@@ -24,6 +27,7 @@ ENTRY_KIND = "soft_delay_template"
 # An experimental software admission threshold, not a scanner safety limit.
 TIMING_TOLERANCE_S = 1e-6
 _ID = re.compile(r"[0-9a-f]{64}")
+_PROTOCOL_ID = re.compile(r"[0-9a-f]{32}")
 
 
 def _require(condition, message):
@@ -72,8 +76,24 @@ def validate_execution(path: Path, materialization: dict, template_id: str) -> d
     # The first profile does not handle parallel imaging calibration readouts.
     ima = recon['acquisition_summary']['label_ranges'].get('IMA', [0, 0])
     _require(ima == [0, 0], 'Parallel calibration/imaging labels not supported')
-    return {'metadata': recon['normalized'], 'grid': grid,
-            'name': info['definitions_as_parsed'].get('Name')}
+    return jsonable({'metadata': recon['normalized'], 'grid': grid,
+                     'name': info['definitions_as_parsed'].get('Name')})
+
+
+def _parameter_values(template, overrides):
+    _require(isinstance(overrides, Mapping), 'Parameters must be a mapping in seconds')
+    _require(all(isinstance(value, Real) and not isinstance(value, bool)
+                 and math.isfinite(value) for value in overrides.values()),
+             'Parameters must be finite numbers in seconds')
+    return select_values(template['parameters'], overrides)
+
+
+def _protocol_name(name):
+    _require(isinstance(name, str) and 0 < len(name.strip()) <= 128,
+             'Protocol name must contain 1 to 128 characters')
+    _require(not any(ord(char) < 32 or ord(char) == 127 for char in name),
+             'Protocol name must not contain control characters')
+    return name.strip()
 
 
 class SequenceLibrary:
@@ -177,9 +197,138 @@ class SequenceLibrary:
             staging.rename(target)
         return self.get(template_id)
 
+    def prepare_execution(self, template_id, overrides, output):
+        """Publish a verified, fixed execution directory, not a scan authorization.
+
+        Used by the editor and future scan preparation. Every invocation validates
+        the actual requested values against the original template; a stored
+        protocol or earlier preview is never a substitute for these checks.
+        """
+        template = self.get(template_id)
+        values = _parameter_values(template, overrides)
+        output = Path(output).absolute()
+        _require(output.parent.is_dir() and not output.exists() and not output.is_symlink(),
+                 'Choose a new execution directory under an existing directory')
+        with tempfile.TemporaryDirectory(prefix='.execution-stage-', dir=output.parent) as tmp:
+            candidate = Path(tmp) / 'candidate'
+            result = materialize(self.template_path(template_id), candidate, values)
+            _require(result['requested_s'] == values, 'Resolved request differs from parameters')
+            execution = candidate / 'execution_candidate.seq'
+            checks = validate_execution(execution, result, template_id)
+            _require(math.isfinite(result['duration_s']) and result['duration_s'] > 0,
+                     'Invalid execution duration')
+            report = {
+                'schema_version': 1, 'template_id': template_id,
+                'execution_sha256': result['execution_sha256'],
+                'parameters_s': values, 'physical_timing_s': result['physical_timing_s'],
+                'duration_s': result['duration_s'], 'metadata': checks['metadata'],
+                'grid': checks['grid'], 'status': 'validated_for_editing',
+                'verification': {'format_timing': 'passed', 'static_metadata': 'passed',
+                                 'physical_grid': 'passed', 'requested_timing': 'passed',
+                                 'simulation': 'not_checked', 'reconstruction': 'not_checked',
+                                 'hardware': 'not_checked'},
+            }
+            (candidate / 'validation.json').write_text(
+                json.dumps(report, indent=2, allow_nan=False, ensure_ascii=False) + '\n',
+                encoding='utf-8')
+            _require(not output.exists() and not output.is_symlink(), 'Output already exists')
+            candidate.rename(output)
+        return report
+
+    def preview(self, template_id, overrides):
+        """Validate a parameter selection without retaining another waveform file."""
+        with tempfile.TemporaryDirectory(prefix='mri4all-protocol-preview-') as tmp:
+            return self.prepare_execution(template_id, overrides, Path(tmp) / 'execution')
+
+    def _protocol_directory(self, template_id):
+        self.get(template_id)
+        directory = self._entry_path(template_id) / 'presets'
+        _require(not directory.is_symlink() and (not directory.exists() or directory.is_dir()),
+                 'Invalid protocol directory')
+        return directory
+
+    def _protocol_path(self, template_id, protocol_id):
+        _require(isinstance(protocol_id, str) and _PROTOCOL_ID.fullmatch(protocol_id),
+                 'Invalid protocol ID')
+        return self._protocol_directory(template_id) / (protocol_id + '.json')
+
+    def get_protocol(self, template_id, protocol_id):
+        path = self._protocol_path(template_id, protocol_id)
+        _require(path.is_file() and not path.is_symlink(), 'Saved protocol not found')
+        try:
+            record = json.loads(path.read_text(encoding='utf-8'))
+            template = self.get(template_id)
+            validation = record['validation']
+            _require(record['schema_version'] == 1 and record['template_id'] == template_id
+                     and record['id'] == protocol_id and record['status'] == 'saved_for_editing'
+                     and _protocol_name(record['name']) == record['name']
+                     and _parameter_values(template, record['parameters_s']) == record['parameters_s']
+                     and validation['template_id'] == template_id
+                     and validation['parameters_s'] == record['parameters_s']
+                     and validation['status'] == 'validated_for_editing'
+                     and _ID.fullmatch(validation['execution_sha256'])
+                     and math.isfinite(validation['duration_s']) and validation['duration_s'] > 0
+                     and set(validation['physical_timing_s']) == set(record['parameters_s'])
+                     and all(math.isfinite(value) and value > 0 and
+                             abs(value - record['parameters_s'][hint]) <= TIMING_TOLERANCE_S
+                             for hint, value in validation['physical_timing_s'].items())
+                     and validation['grid']['source_sha256'] == validation['execution_sha256']
+                     and validation['grid']['status'] == 'passed_grid_only'
+                     and validation['verification']['hardware'] == 'not_checked',
+                     'Invalid saved protocol')
+            json.dumps(record, allow_nan=False)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ImportRejected(f'Invalid saved protocol: {protocol_id}: {exc}') from exc
+        return record
+
+    def list_protocols(self, template_id):
+        directory = self._protocol_directory(template_id)
+        if not directory.exists():
+            return []
+        return sorted((self.get_protocol(template_id, path.stem)
+                       for path in directory.iterdir()
+                       if path.suffix == '.json' and _PROTOCOL_ID.fullmatch(path.stem)),
+                      key=lambda record: (record['name'].casefold(), record['id']))
+
+    def save_protocol(self, template_id, name, overrides, *, protocol_id=None):
+        """Create or explicitly update a validated parameter preset.
+
+        Presets share the immutable template. Only JSON is persisted; the
+        execution is regenerated and checked before any future scan preparation.
+        This directory, like the template catalogue, assumes one local writer.
+        """
+        name = _protocol_name(name)
+        if protocol_id is not None:
+            self.get_protocol(template_id, protocol_id)
+        for existing in self.list_protocols(template_id):
+            _require(existing['id'] == protocol_id or existing['name'].casefold() != name.casefold(),
+                     'A protocol with this name already exists for the template')
+        validation = self.preview(template_id, overrides)
+        identifier = protocol_id if protocol_id is not None else uuid4().hex
+        path = self._protocol_path(template_id, identifier)
+        record = {
+            'schema_version': 1, 'id': identifier, 'template_id': template_id,
+            'name': name, 'parameters_s': validation['parameters_s'],
+            'validation': validation, 'status': 'saved_for_editing',
+        }
+        path.parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.preset-stage-', dir=path.parent) as tmp:
+            staging = Path(tmp) / 'record.json'
+            staging.write_text(json.dumps(record, indent=2, allow_nan=False, ensure_ascii=False) + '\n',
+                               encoding='utf-8')
+            if protocol_id is None:
+                _require(not path.exists() and not path.is_symlink(), 'Protocol ID already exists')
+            staging.replace(path)
+        return record
+
+    def remove_protocol(self, template_id, protocol_id):
+        self.get_protocol(template_id, protocol_id)
+        self._protocol_path(template_id, protocol_id).unlink()
+
     def remove(self, template_id):
         """Remove only a registered library copy, never the source or a scan."""
-        self.get(template_id)
+        _require(not self.list_protocols(template_id),
+                 'Remove saved protocols before removing their template')
         entry = self._entry_path(template_id)
         with tempfile.TemporaryDirectory(prefix='.removed-', dir=self.root) as tmp:
             entry.rename(Path(tmp) / 'entry')
@@ -193,6 +342,19 @@ def main(argv=None):
     sub.add_parser('list')
     sub.add_parser('show').add_argument('id')
     sub.add_parser('remove').add_argument('id')
+    sub.add_parser('list-protocols').add_argument('id')
+    for command in ('preview', 'prepare-execution', 'save-protocol'):
+        action = sub.add_parser(command)
+        action.add_argument('id')
+        action.add_argument('--set', action='append', default=[], metavar='HINT=SECONDS')
+        if command == 'prepare-execution':
+            action.add_argument('--output-dir', type=Path, required=True)
+        elif command == 'save-protocol':
+            action.add_argument('--name', required=True)
+            action.add_argument('--protocol-id')
+    remove_protocol = sub.add_parser('remove-protocol')
+    remove_protocol.add_argument('id')
+    remove_protocol.add_argument('protocol_id')
     args = parser.parse_args(argv)
     library = SequenceLibrary(args.library)
     try:
@@ -202,9 +364,21 @@ def main(argv=None):
             result = library.list()
         elif args.command == 'show':
             result = library.get(args.id)
-        else:
+        elif args.command == 'remove':
             library.remove(args.id)
             result = {'removed': args.id}
+        elif args.command == 'list-protocols':
+            result = library.list_protocols(args.id)
+        elif args.command == 'remove-protocol':
+            library.remove_protocol(args.id, args.protocol_id)
+            result = {'removed': args.protocol_id}
+        elif args.command == 'preview':
+            result = library.preview(args.id, parse_overrides(args.set))
+        elif args.command == 'prepare-execution':
+            result = library.prepare_execution(args.id, parse_overrides(args.set), args.output_dir)
+        else:
+            result = library.save_protocol(args.id, args.name, parse_overrides(args.set),
+                                           protocol_id=args.protocol_id)
         print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     except (ValueError, AssertionError, RuntimeError, OSError) as exc:
         print(f'REJECTED: {type(exc).__name__}: {exc}', file=sys.stderr)

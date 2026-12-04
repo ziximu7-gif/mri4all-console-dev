@@ -2,31 +2,17 @@
 from pathlib import Path
 
 from PyQt5 import uic
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox, QTreeWidgetItem
 
 from common.constants import mri4all_paths
 from sequence_backend.library import SequenceLibrary
+from .protocol_editor import ProtocolEditor
+from .sequence_worker import LibraryWorker
 
 
 def show_protocol_browser():
     ProtocolBrowser().exec_()
-
-
-class _ImportWorker(QThread):
-    succeeded = pyqtSignal(object)
-    failed = pyqtSignal(str)
-
-    def __init__(self, library, source, parent=None):
-        super().__init__(parent)
-        self.library = library
-        self.source = source
-
-    def run(self):
-        try:
-            self.succeeded.emit(self.library.import_template(self.source))
-        except Exception as exc:
-            self.failed.emit(f'{type(exc).__name__}: {exc}')
 
 
 class ProtocolBrowser(QDialog):
@@ -36,36 +22,60 @@ class ProtocolBrowser(QDialog):
         self.library = library if library is not None else SequenceLibrary(mri4all_paths.DATA_SEQUENCE_LIBRARY)
         self._worker = None
         self._records = {}
+        self._protocols = {}
         self.importButton.clicked.connect(self.import_clicked)
         self.refreshButton.clicked.connect(self.refresh)
         self.deleteButton.clicked.connect(self.delete_clicked)
+        self.editButton.clicked.connect(self.edit_clicked)
         self.closeButton.clicked.connect(self.reject)
         self.treeWidget.currentItemChanged.connect(self._selection_changed)
-        self.treeWidget.setRootIsDecorated(False)
+        self.treeWidget.setRootIsDecorated(True)
         self.refresh()
 
-    def refresh(self, selected_id=None):
+    def refresh(self, selected_id=None, protocol_id=None):
         # Qt's clicked(bool) may supply False rather than a template ID.
         if not isinstance(selected_id, str):
             selected_id = self.selected_id()
+            protocol_id = self.selected_protocol_id()
         self.treeWidget.clear()
         self._records = {}
+        self._protocols = {}
+        selected = None
         try:
             records = self.library.list()
             for record in records:
-                self._records[record['id']] = record
+                template_id = record['id']
+                self._records[template_id] = record
                 matrix = ' x '.join(map(str, record['metadata']['recon_matrix']))
                 timing = record['default_materialization']['physical_timing_s']
                 item = QTreeWidgetItem([record['name'], matrix,
                                         f"{timing['TE']*1000:.3f}", f"{timing['TR']*1000:.3f}"])
-                item.setData(0, Qt.UserRole, record['id'])
+                item.setData(0, Qt.UserRole, template_id)
                 self.treeWidget.addTopLevelItem(item)
-                if record['id'] == selected_id:
-                    self.treeWidget.setCurrentItem(item)
-            if self.treeWidget.currentItem() is None and records:
+                if template_id == selected_id:
+                    selected = item
+                for preset in self.library.list_protocols(template_id):
+                    pid = preset['id']
+                    self._protocols[(template_id, pid)] = preset
+                    measured = preset['validation']['physical_timing_s']
+                    child = QTreeWidgetItem([preset['name'], matrix,
+                                             f"{measured['TE']*1000:.3f}", f"{measured['TR']*1000:.3f}"])
+                    child.setData(0, Qt.UserRole, template_id)
+                    child.setData(0, Qt.UserRole + 1, pid)
+                    item.addChild(child)
+                    if template_id == selected_id and pid == protocol_id:
+                        selected = child
+                item.setExpanded(True)
+            if selected is not None:
+                self.treeWidget.setCurrentItem(selected)
+            elif records:
                 self.treeWidget.setCurrentItem(self.treeWidget.topLevelItem(0))
-            self.statusLabel.setText(f'{len(records)} imported template(s)')
+            self.statusLabel.setText(f'{len(records)} imported template(s), '
+                                     f'{len(self._protocols)} saved protocol(s)')
         except Exception as exc:
+            self.treeWidget.clear()
+            self._records.clear()
+            self._protocols.clear()
             self.statusLabel.setText('Unable to read sequence library')
             QMessageBox.critical(self, 'Sequence library', str(exc))
             self._selection_changed()
@@ -77,9 +87,17 @@ class ProtocolBrowser(QDialog):
         item = self.treeWidget.currentItem()
         return item.data(0, Qt.UserRole) if item else None
 
+    def selected_protocol_id(self):
+        item = self.treeWidget.currentItem()
+        return item.data(0, Qt.UserRole + 1) if item else None
+
     def _selection_changed(self, *_):
-        record = self._records.get(self.selected_id())
-        self.deleteButton.setEnabled(record is not None and self._worker is None)
+        template_id, protocol_id = self.selected_id(), self.selected_protocol_id()
+        record = self._records.get(template_id)
+        preset = self._protocols.get((template_id, protocol_id))
+        enabled = record is not None and self._worker is None
+        self.deleteButton.setEnabled(enabled)
+        self.editButton.setEnabled(enabled)
         if record is None:
             self.details.clear()
             return
@@ -87,17 +105,41 @@ class ProtocolBrowser(QDialog):
         lines = [record['name'], f"Source: {record['source_name']}",
                  f"Pulseq: {record['source_format']}",
                  'FOV (mm): ' + ' x '.join(f'{v*1000:g}' for v in metadata['recon_fov_m']),
-                 'Matrix: ' + ' x '.join(map(str, metadata['recon_matrix'])),
-                 f"Default duration: {record['default_materialization']['duration_s']:.6g} s", '',
-                 'Editable timing parameters (mathematical limits only):']
-        for param in record['parameters']:
-            upper = 'unbounded' if param['max_s'] is None else f"{param['max_s']*1000:g} ms"
-            lines.append(f"{param['hint']}: {param['default_s']*1000:g} ms "
-                         f"({param['min_s']*1000:g} ms to {upper})")
-        lines += ['', 'Default timing, metadata and Cartesian grid checks passed.',
-                  'Not approved for acquisition. Simulation and hardware are not checked.', '',
+                 'Matrix: ' + ' x '.join(map(str, metadata['recon_matrix']))]
+        if preset is not None:
+            report = preset['validation']
+            lines += ['', 'Saved protocol: ' + preset['name'],
+                      f"Duration: {report['duration_s']:.9g} s"]
+            for hint, value in preset['parameters_s'].items():
+                actual = report['physical_timing_s'][hint]
+                lines.append(f'{hint}: requested {value*1000:.12g} ms; measured {actual*1000:.12g} ms')
+            lines += ['', 'Saved parameter validation passed. Revalidate before preparing a scan.']
+        else:
+            lines += [f"Default duration: {record['default_materialization']['duration_s']:.6g} s", '',
+                      'Editable timing parameters (mathematical limits only):']
+            for param in record['parameters']:
+                upper = 'unbounded' if param['max_s'] is None else f"{param['max_s']*1000:g} ms"
+                lines.append(f"{param['hint']}: {param['default_s']*1000:g} ms "
+                             f"({param['min_s']*1000:g} ms to {upper})")
+            lines += ['', 'Default timing, metadata and Cartesian grid checks passed.']
+        lines += ['Not approved for acquisition. Simulation and hardware are not checked.', '',
                   f"Template SHA256: {record['id']}"]
         self.details.setPlainText('\n'.join(lines))
+
+    def edit_clicked(self):
+        template_id, protocol_id = self.selected_id(), self.selected_protocol_id()
+        if not template_id or self._worker is not None:
+            return
+        try:
+            editor = ProtocolEditor(self.library, template_id, protocol_id, self)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Unable to edit protocol', str(exc))
+            return
+        try:
+            if editor.exec_() == QDialog.Accepted and editor.saved_protocol is not None:
+                self.refresh(template_id, editor.saved_protocol['id'])
+        finally:
+            editor.deleteLater()
 
     def import_clicked(self):
         source, _ = QFileDialog.getOpenFileName(self, 'Import Pulseq template', '', 'Pulseq (*.seq)')
@@ -107,13 +149,14 @@ class ProtocolBrowser(QDialog):
     def start_import(self, source):
         if self._worker is not None:
             return
-        self._worker = _ImportWorker(self.library, source, self)
+        self._worker = LibraryWorker(self.library.import_template, source, parent=self)
         self._worker.succeeded.connect(self._import_succeeded)
         self._worker.failed.connect(self._import_failed)
         self._worker.finished.connect(self._import_finished)
         self.importButton.setEnabled(False)
         self.refreshButton.setEnabled(False)
         self.deleteButton.setEnabled(False)
+        self.editButton.setEnabled(False)
         self.closeButton.setEnabled(False)
         self.statusLabel.setText('Validating template...')
         self._worker.start()
@@ -135,16 +178,23 @@ class ProtocolBrowser(QDialog):
         self._selection_changed()
 
     def delete_clicked(self):
-        template_id = self.selected_id()
+        template_id, protocol_id = self.selected_id(), self.selected_protocol_id()
         if not template_id or self._worker is not None:
             return
-        reply = QMessageBox.question(self, 'Remove template',
-                                     'Remove this library copy? The original .seq and scans are not deleted.',
+        kind = 'protocol' if protocol_id else 'template'
+        message = ('Remove this saved parameter preset?' if protocol_id else
+                   'Remove this library copy? Remove its saved protocols first. '
+                   'The original .seq and scans are not deleted.')
+        reply = QMessageBox.question(self, 'Remove ' + kind, message,
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
             try:
-                self.library.remove(template_id)
-                self.refresh()
+                if protocol_id:
+                    self.library.remove_protocol(template_id, protocol_id)
+                    self.refresh(template_id)
+                else:
+                    self.library.remove(template_id)
+                    self.refresh()
             except Exception as exc:
                 QMessageBox.warning(self, 'Remove failed', str(exc))
 

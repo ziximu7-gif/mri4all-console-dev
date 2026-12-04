@@ -1,4 +1,5 @@
 """Catalogue lifecycle and admission policy; physics libraries mocked here."""
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -33,7 +34,8 @@ def inputs(tmp_path, monkeypatch):
     info = {'sha256': execution_id, 'format_timing_ok': True,
             'definitions_as_parsed': {'Name': 'Reference GRE'},
             'reconstruction_metadata': {'status': 'passed_static_profile', 'errors': [],
-                'normalized': {'recon_matrix': [64,64,1], 'recon_fov_m': [.224,.224,.003],
+                'normalized': {'recon_matrix': (64,64,1), 'recon_fov_m': (.224,.224,.003),
+                               'encoded_matrix': (64,64,1), 'encoded_fov_m': (.224,.224,.003),
                                'te_s': .006, 'tr_s': .03},
                 'acquisition_summary': {'label_ranges': {'REV': [0,0]}}}}
     grid = {'source_sha256': execution_id, 'geometry_source': 'declared_normalized_metadata',
@@ -166,3 +168,132 @@ def test_cli_uses_same_library(inputs, capsys):
     assert json.loads(capsys.readouterr().out) == record
     assert lib.main(prefix + ['remove', record['id']]) == 0
     assert json.loads(capsys.readouterr().out) == {'removed': record['id']}
+
+
+@pytest.fixture
+def editable_template(inputs, monkeypatch):
+    source, library, schema, result, info, grid = inputs
+    entry = library.import_template(source)
+    calls = []
+
+    def generate(snapshot, output, values):
+        assert Path(snapshot).read_bytes() == source.read_bytes()
+        calls.append(dict(values))
+        output.mkdir()
+        (output / 'execution_candidate.seq').write_bytes(b'fixed execution bytes\n')
+        physical = dict(values)
+        info['reconstruction_metadata']['normalized'].update(
+            te_s=physical['TE'], tr_s=physical['TR'])
+        generated = dict(result, requested_s=dict(values), physical_timing_s=physical,
+                         duration_s=64 * values['TR'])
+        (output / 'materialization.json').write_text(json.dumps(generated))
+        return generated
+
+    monkeypatch.setattr(lib, 'materialize', generate)
+    # Real inspectors return fresh reports, rather than shared mutable dictionaries.
+    monkeypatch.setattr(lib, 'inspect_file', lambda path: copy.deepcopy(info))
+    monkeypatch.setattr(lib, 'audit_file', lambda path: copy.deepcopy(grid))
+    return source, library, entry['id'], info, grid, calls
+
+
+def test_prepare_execution_and_preview(editable_template, tmp_path):
+    source, library, tid, _, _, calls = editable_template
+    data = source.read_bytes()
+    output = tmp_path / 'execution'
+    values = {'TE': .007, 'TR': .05}
+    report = library.prepare_execution(tid, values, output)
+    assert report['parameters_s'] == values
+    assert report['physical_timing_s'] == values
+    assert report['duration_s'] == pytest.approx(3.2)
+    assert report['verification']['hardware'] == 'not_checked'
+    assert report['execution_sha256'] == digest((output / 'execution_candidate.seq').read_bytes())
+    assert json.loads((output / 'validation.json').read_text()) == report
+    assert (output / 'materialization.json').is_file()
+    assert library.preview(tid, values) == report
+    assert calls == [values, values]
+    assert library.list_protocols(tid) == []
+    assert source.read_bytes() == library.template_path(tid).read_bytes() == data
+    with pytest.raises(ImportRejected, match='new execution directory'):
+        library.prepare_execution(tid, {}, output)
+    assert json.loads((output / 'validation.json').read_text()) == report
+
+
+@pytest.mark.parametrize('bad', [{'TE': .003}, {'TR': .001}, {'TI': .01},
+                                  {'TE': True}, {'TE': '0.006'}, {'TE': float('nan')}])
+def test_bad_values_do_not_generate(editable_template, tmp_path, bad):
+    _, library, tid, _, _, calls = editable_template
+    output = tmp_path / 'not_created'
+    with pytest.raises(ImportRejected):
+        library.prepare_execution(tid, bad, output)
+    assert not calls
+    assert not output.exists()
+
+
+def test_bad_execution_not_published(editable_template, tmp_path):
+    _, library, tid, _, grid, _ = editable_template
+    output = tmp_path / 'not_created'
+    grid['status'] = 'blocked'
+    grid['errors'] = ['wrong grid']
+    with pytest.raises(ImportRejected, match='Physical grid validation'):
+        library.prepare_execution(tid, {}, output)
+    assert not output.exists()
+    assert not list(tmp_path.glob('.execution-stage-*'))
+    with pytest.raises(ImportRejected):
+        library.save_protocol(tid, 'Rejected', {})
+    assert library.list_protocols(tid) == []
+
+
+def test_named_protocol_lifecycle(editable_template):
+    source, library, tid, _, _, calls = editable_template
+    initial = source.read_bytes()
+    first = library.save_protocol(tid, '  Fast  ', {'TR': .02})
+    second = library.save_protocol(tid, 'Long TE', {'TE': .007, 'TR': .04})
+    assert first['name'] == 'Fast'
+    assert first['parameters_s'] == {'TE': .006, 'TR': .02}
+    assert first['id'] != second['id']
+    fresh = lib.SequenceLibrary(library.root)
+    assert fresh.list_protocols(tid) == [first, second]
+    assert fresh.get_protocol(tid, first['id']) == first
+    assert len(calls) == 2
+    updated = fresh.save_protocol(tid, 'Fast revised', {'TE': .005, 'TR': .03}, protocol_id=first['id'])
+    assert updated['id'] == first['id']
+    assert fresh.get_protocol(tid, first['id']) == updated
+    assert len(fresh.list_protocols(tid)) == 2
+    assert source.read_bytes() == fresh.template_path(tid).read_bytes() == initial
+    assert len(list((library.root / tid).rglob('*.seq'))) == 1
+    with pytest.raises(ImportRejected, match='Remove saved protocols'):
+        fresh.remove(tid)
+    fresh.remove_protocol(tid, first['id'])
+    assert fresh.list_protocols(tid) == [second]
+    fresh.remove_protocol(tid, second['id'])
+    fresh.remove(tid)
+    assert source.read_bytes() == initial
+    assert fresh.list() == []
+
+
+def test_failed_update_preserves_previous_protocol(editable_template):
+    _, library, tid, _, grid, calls = editable_template
+    saved = library.save_protocol(tid, 'Fast', {})
+    with pytest.raises(ImportRejected, match='already exists'):
+        library.save_protocol(tid, 'fast', {})
+    assert len(calls) == 1
+    with pytest.raises(ImportRejected, match='Protocol name'):
+        library.save_protocol(tid, '', {})
+    grid['status'] = 'blocked'
+    grid['errors'] = ['wrong grid']
+    with pytest.raises(ImportRejected):
+        library.save_protocol(tid, 'Changed', {'TE': .007}, protocol_id=saved['id'])
+    assert library.get_protocol(tid, saved['id']) == saved
+    assert library.list_protocols(tid) == [saved]
+
+
+def test_protocol_id_and_manifest_integrity(editable_template):
+    _, library, tid, *_ = editable_template
+    saved = library.save_protocol(tid, 'Fast', {})
+    with pytest.raises(ImportRejected, match='Invalid protocol ID'):
+        library.remove_protocol(tid, '../../sequence.seq')
+    path = library.root / tid / 'presets' / (saved['id'] + '.json')
+    edited = dict(saved, parameters_s={'TE': .007, 'TR': .03})
+    path.write_text(json.dumps(edited))
+    with pytest.raises(ImportRejected, match='Invalid saved protocol'):
+        library.get_protocol(tid, saved['id'])

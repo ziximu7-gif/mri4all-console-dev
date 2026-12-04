@@ -75,3 +75,35 @@ uv run --locked python -m sequence_backend.library --library /opt/mri4all/data/s
 
 The existing fixed-file `register` CLI is a diagnostic/research tool, not the
 application's catalogue. It is not exposed by the Protocol Browser.
+
+### Parameter editor and saved protocols
+
+Select a template and open **Edit parameters...** to create a named protocol.
+The editor builds its fields from the template's Soft Delay parameter schema,
+shows milliseconds, and sends seconds to the backend. Matrix/FOV are read-only.
+Validate generates an ephemeral execution and displays measured TE/TR and
+actual total duration. Save independently repeats the same validation before
+publishing a preset. Select a saved child entry to edit it; select the parent
+template to create another protocol. Names are unique within each template.
+
+Presets are JSON records in `<template SHA256>/presets/<protocol ID>.json`.
+They refer to the unchanged template and store the requested values and the
+last validation report, not another waveform. A template with saved protocols
+cannot be removed until those protocols are removed. A failed edit leaves the
+previous record intact. The catalogue still assumes one local writer.
+
+`SequenceLibrary.prepare_execution(template_id, overrides, output)` creates a
+new output directory containing `execution_candidate.seq`,
+`materialization.json` and `validation.json` only after all existing admission
+checks pass. `preview` calls this method in a temporary directory. This is the
+future scan preparation entry point; no scan is queued or run in this release.
+Stored validation is informational; always regenerate and validate when
+preparing an execution. The initial TE/TR GRE profile and all existing timing,
+trajectory and hardware limitations remain unchanged.
+
+CLI equivalents (SI seconds):
+
+```sh
+uv run --locked python -m sequence_backend.library --library /opt/mri4all/data/sequence_library preview TEMPLATE_ID --set TE=0.006 --set TR=0.03
+uv run --locked python -m sequence_backend.library --library /opt/mri4all/data/sequence_library save-protocol TEMPLATE_ID --name 'GRE TE6 TR30' --set TE=0.006 --set TR=0.03
+```

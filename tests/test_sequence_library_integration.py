@@ -131,3 +131,86 @@ def test_protocol_browser_import_and_remove(app, gre_template, tmp_path, monkeyp
     assert library.list() == []
     browser.close()
     reopened.close()
+
+
+def test_edited_real_protocol(gre_template, tmp_path):
+    library = SequenceLibrary(tmp_path / 'library')
+    entry = library.import_template(gre_template)
+    tid = entry['id']
+    original = gre_template.read_bytes()
+    values = {'TE': .0007, 'TR': .003}
+    output = tmp_path / 'edited'
+    report = library.prepare_execution(tid, values, output)
+    assert report['physical_timing_s'] == pytest.approx(values, abs=1e-9)
+    assert report['duration_s'] == pytest.approx(.006, abs=1e-9)
+    assert report['grid']['status'] == 'passed_grid_only'
+    saved = library.save_protocol(tid, 'Edited GRE', values)
+    assert SequenceLibrary(library.root).get_protocol(tid, saved['id']) == saved
+    assert saved['validation']['execution_sha256'] == report['execution_sha256']
+    assert gre_template.read_bytes() == library.template_path(tid).read_bytes() == original
+    with pytest.raises(ImportRejected):
+        library.save_protocol(tid, 'Invalid', {'TE': .0002, 'TR': .003})
+    assert library.list_protocols(tid) == [saved]
+
+
+def test_protocol_editor_and_persistent_tree(app, gre_template, tmp_path, monkeypatch):
+    from PyQt5.QtCore import QEventLoop, QTimer
+    from PyQt5.QtWidgets import QMessageBox
+    from services.ui.protocol_editor import ProtocolEditor
+    from services.ui.protocolbrowser import ProtocolBrowser
+
+    library = SequenceLibrary(tmp_path / 'library')
+    tid = library.import_template(gre_template)['id']
+    editor = ProtocolEditor(library, tid)
+    assert set(editor.parameter_inputs) == {'TE', 'TR'}
+    assert editor.values_s() == pytest.approx({'TE': .00059, 'TR': .002})
+
+    def finish():
+        worker = editor._worker
+        assert worker is not None
+        loop = QEventLoop()
+        worker.finished.connect(loop.quit)
+        QTimer.singleShot(30000, loop.quit)
+        if editor._worker is not None:
+            loop.exec_()
+        if editor._worker is not None:
+            worker.wait()
+            app.processEvents()
+        assert editor._worker is None
+
+    editor.parameter_inputs['TE'].setText('0.2')
+    editor.validate_clicked()
+    finish()
+    assert editor.last_validation is None
+    assert 'Rejected:' in editor.result.toPlainText()
+    assert library.list_protocols(tid) == []
+    editor.parameter_inputs['TE'].setText('0.7')
+    editor.parameter_inputs['TR'].setText('3')
+    editor.validate_clicked()
+    finish()
+    assert editor.last_validation['duration_s'] == pytest.approx(.006, abs=1e-9)
+    assert 'Execution validation passed' in editor.result.toPlainText()
+    editor.parameter_inputs['TR'].setText('4')
+    assert editor.last_validation is None
+    editor.name_edit.setText('GUI protocol')
+    editor.save_clicked()
+    finish()
+    saved = editor.saved_protocol
+    assert saved is not None and saved['parameters_s'] == pytest.approx({'TE': .0007, 'TR': .004})
+    reopened = ProtocolBrowser(library=SequenceLibrary(library.root))
+    parent = reopened.treeWidget.topLevelItem(0)
+    assert parent.childCount() == 1
+    reopened.treeWidget.setCurrentItem(parent.child(0))
+    assert reopened.selected_id() == tid
+    assert reopened.selected_protocol_id() == saved['id']
+    assert 'GUI protocol' in reopened.details.toPlainText()
+    existing = ProtocolEditor(library, tid, saved['id'])
+    assert existing.values_s() == pytest.approx(saved['parameters_s'])
+    existing.close()
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args: QMessageBox.Yes)
+    reopened.delete_clicked()
+    assert reopened.treeWidget.topLevelItem(0).childCount() == 0
+    assert library.list_protocols(tid) == []
+    assert library.get(tid)['id'] == tid
+    reopened.close()
+    editor.close()
