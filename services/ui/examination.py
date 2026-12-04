@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 import json
 import time
+import tempfile
 
 from PyQt5 import uic
 from PyQt5.QtCore import *
@@ -112,9 +113,7 @@ class ExaminationWindow(QMainWindow):
         self.actionLog_Viewer.triggered.connect(logviewer.show_logviewer)
         self.actionConfiguration.triggered.connect(configuration.show_configuration)
         self.actionSystem_Status.triggered.connect(systemstatus.show_systemstatus)
-        self.actionProtocol_Browser.triggered.connect(
-            protocolbrowser.show_protocol_browser
-        )
+        self.actionProtocol_Browser.triggered.connect(self.open_protocol_browser)
         self.actionStudy_Viewer.triggered.connect(studyviewer.show_viewer)
         self.action_set3Viewers.triggered.connect(self.set3Viewers)
         self.action_set2Viewers.triggered.connect(self.set2Viewers)
@@ -127,9 +126,7 @@ class ExaminationWindow(QMainWindow):
         self.protocolBrowserButton.setToolTip("Open protocol browser")
         self.protocolBrowserButton.setIcon(qta.icon("fa5s.list"))
         self.protocolBrowserButton.setIconSize(QSize(32, 32))
-        self.protocolBrowserButton.clicked.connect(
-            protocolbrowser.show_protocol_browser
-        )
+        self.protocolBrowserButton.clicked.connect(self.open_protocol_browser)
 
         self.resultsViewerButton.setText("")
         self.resultsViewerButton.setToolTip("Open study viewer")
@@ -794,6 +791,28 @@ class ExaminationWindow(QMainWindow):
     def shutdown_clicked(self):
         ui_runtime.shutdown()
 
+    def open_protocol_browser(self):
+        if ui_runtime.editor_active:
+            QMessageBox.information(self, "Protocol browser", "Finish editing the current scan first.")
+            return
+        # The browser prepares files in its worker; only the UI thread creates
+        # the exam's task and modifies scan_queue_list.
+        with tempfile.TemporaryDirectory(prefix="mri4all-scan-draft-") as tmp:
+            destination = Path(tmp) / "snapshot" if ui_runtime.exam_information.id else None
+            browser = protocolbrowser.ProtocolBrowser(self, snapshot_destination=destination)
+            try:
+                if browser.exec_() != QDialog.Accepted or browser.prepared_snapshot is None:
+                    return
+                if not ui_runtime.create_new_imported_scan(browser.prepared_snapshot):
+                    raise RuntimeError("Unable to create scan draft. See console log.")
+                self.sync_queue_widget(False)
+                self.scroll_queue_end()
+                self.set_status_message("Validated Pulseq draft added; acquisition not enabled")
+            except Exception as exc:
+                QMessageBox.warning(self, "Insert to queue failed", str(exc))
+            finally:
+                browser.deleteLater()
+
     def prepare_sequence_list(self):
         """
         Insert entries for the installed sequences to the "Add sequence" menu.
@@ -1110,6 +1129,26 @@ class ExaminationWindow(QMainWindow):
         scan_entry = ui_runtime.get_scan_queue_entry(index)
         if not scan_entry:
             log.error("Invalid scan queue index selected")
+            return
+
+        if scan_entry.sequence == mri4all_defs.IMPORTED_PULSEQ:
+            try:
+                scan_path = ui_runtime.get_scan_location(index)
+                scan_task = task.read_task(scan_path)
+                snapshot = task.read_imported_snapshot(scan_path, scan_task)
+                report = snapshot["validation"]
+                timing = report["physical_timing_s"]
+                QMessageBox.information(
+                    self, "Imported Pulseq draft",
+                    f"{scan_task.protocol_name}\n"
+                    f"TE: {timing['TE'] * 1000:g} ms\nTR: {timing['TR'] * 1000:g} ms\n"
+                    f"Duration: {report['duration_s']:g} s\n\n"
+                    f"Execution: {Path(scan_path) / mri4all_taskdata.SEQ / 'execution.seq'}\n"
+                    "This draft is immutable. Edit a preset in Protocol Browser and insert a new draft.\n"
+                    "Acquisition is not enabled.",
+                )
+            except Exception as exc:
+                QMessageBox.warning(self, "Invalid Pulseq draft", str(exc))
             return
 
         # Protocols can only be edited if they have not been scanned yet

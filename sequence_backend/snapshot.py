@@ -1,0 +1,89 @@
+"""Immutable task inputs for imported Pulseq; independent of GUI and hardware."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import tempfile
+
+from .registry import ImportRejected, read_bytes
+
+FILES = ('template.seq', 'execution.seq', 'protocol.json',
+         'materialization.json', 'validation.json')
+
+
+def require(condition, message):
+    if not condition:
+        raise ImportRejected(message)
+
+
+def read_snapshot(directory):
+    """Verify stored byte identities and report linkage, not scanner safety."""
+    directory = Path(directory)
+    require(directory.is_dir() and not directory.is_symlink(), 'Missing scan snapshot')
+    for name in FILES:
+        path = directory / name
+        require(path.is_file() and not path.is_symlink(), f'Missing or invalid snapshot file: {name}')
+    try:
+        protocol = json.loads((directory / 'protocol.json').read_text(encoding='utf-8'))
+        validation = json.loads((directory / 'validation.json').read_text(encoding='utf-8'))
+        materialization = json.loads((directory / 'materialization.json').read_text(encoding='utf-8'))
+        tid = hashlib.sha256(read_bytes(directory / 'template.seq')).hexdigest()
+        eid = hashlib.sha256(read_bytes(directory / 'execution.seq')).hexdigest()
+        require(protocol['template_id'] == validation['template_id'] == materialization['source_sha256'] == tid,
+                'Template snapshot hash mismatch')
+        require(validation['execution_sha256'] == materialization['execution_sha256'] == eid,
+                'Execution snapshot hash mismatch')
+        require(protocol['schema_version'] == validation['schema_version'] == 1
+                and re.fullmatch(r'[0-9a-f]{32}', protocol['id']) is not None
+                and isinstance(protocol['name'], str) and protocol['name'].strip()
+                and protocol['parameters_s'] == validation['parameters_s'] == materialization['requested_s']
+                and validation['status'] == 'validated_for_editing'
+                and validation['verification']['hardware'] == 'not_checked'
+                and validation['grid']['source_sha256'] == eid
+                and validation['grid']['status'] == 'passed_grid_only',
+                'Inconsistent snapshot provenance or validation')
+        require(validation['physical_timing_s'] == materialization['physical_timing_s']
+                and validation['duration_s'] == materialization['duration_s'],
+                'Inconsistent snapshot timing')
+        json.dumps([protocol, validation, materialization], allow_nan=False)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ImportRejected(f'Invalid scan snapshot: {exc}') from exc
+    return {'template_id': tid, 'protocol_id': protocol['id'], 'execution_sha256': eid,
+            'name': protocol['name'], 'parameters_s': protocol['parameters_s'],
+            'validation': validation}
+
+
+def prepare_snapshot(library, template_id, protocol_id, destination):
+    """Regenerate from a saved preset, then publish the five-file snapshot."""
+    destination = Path(destination).absolute()
+    require(destination.parent.is_dir() and not destination.exists() and not destination.is_symlink(),
+            'Choose a new snapshot directory')
+    protocol = library.get_protocol(template_id, protocol_id)
+    with tempfile.TemporaryDirectory(prefix='.snapshot-', dir=destination.parent) as tmp:
+        stage = Path(tmp) / 'candidate'
+        library.prepare_execution(template_id, protocol['parameters_s'], stage)
+        (stage / 'execution_candidate.seq').rename(stage / 'execution.seq')
+        (stage / 'template.seq').write_bytes(read_bytes(library.template_path(template_id)))
+        # Archive the exact parameter preset used, not its old validation cache.
+        record = {key: protocol[key] for key in ('schema_version', 'id', 'template_id', 'name', 'parameters_s')}
+        (stage / 'protocol.json').write_text(json.dumps(record, indent=2, allow_nan=False,
+                                                       ensure_ascii=False) + '\n', encoding='utf-8')
+        result = read_snapshot(stage)
+        require(not destination.exists() and not destination.is_symlink(), 'Snapshot already exists')
+        stage.rename(destination)
+    return result
+
+
+def copy_snapshot(source, destination):
+    """Copy only the known inputs to a newly created, empty task seq directory."""
+    source, destination = Path(source), Path(destination)
+    before = read_snapshot(source)
+    require(destination.is_dir() and not any(destination.iterdir()), 'Task seq directory must be empty')
+    for name in FILES:
+        shutil.copyfile(source / name, destination / name)
+    after = read_snapshot(destination)
+    require(after == before, 'Snapshot changed during copy')
+    return after

@@ -7,6 +7,7 @@ from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox, QTreeWidgetItem
 
 from common.constants import mri4all_paths
 from sequence_backend.library import SequenceLibrary
+from sequence_backend.snapshot import prepare_snapshot
 from .protocol_editor import ProtocolEditor
 from .sequence_worker import LibraryWorker
 
@@ -16,17 +17,21 @@ def show_protocol_browser():
 
 
 class ProtocolBrowser(QDialog):
-    def __init__(self, parent=None, *, library=None):
+    def __init__(self, parent=None, *, library=None, snapshot_destination=None):
         super().__init__(parent)
         uic.loadUi(str(Path(__file__).with_name('forms') / 'protocolbrowser.ui'), self)
         self.library = library if library is not None else SequenceLibrary(mri4all_paths.DATA_SEQUENCE_LIBRARY)
         self._worker = None
+        self.snapshot_destination = snapshot_destination
+        self.prepared_snapshot = None
         self._records = {}
         self._protocols = {}
         self.importButton.clicked.connect(self.import_clicked)
         self.refreshButton.clicked.connect(self.refresh)
         self.deleteButton.clicked.connect(self.delete_clicked)
         self.editButton.clicked.connect(self.edit_clicked)
+        self.insertButton.clicked.connect(self.insert_clicked)
+        self.insertButton.setVisible(snapshot_destination is not None)
         self.closeButton.clicked.connect(self.reject)
         self.treeWidget.currentItemChanged.connect(self._selection_changed)
         self.treeWidget.setRootIsDecorated(True)
@@ -98,6 +103,7 @@ class ProtocolBrowser(QDialog):
         enabled = record is not None and self._worker is None
         self.deleteButton.setEnabled(enabled)
         self.editButton.setEnabled(enabled)
+        self.insertButton.setEnabled(enabled and preset is not None and self.snapshot_destination is not None)
         if record is None:
             self.details.clear()
             return
@@ -157,6 +163,7 @@ class ProtocolBrowser(QDialog):
         self.refreshButton.setEnabled(False)
         self.deleteButton.setEnabled(False)
         self.editButton.setEnabled(False)
+        self.insertButton.setEnabled(False)
         self.closeButton.setEnabled(False)
         self.statusLabel.setText('Validating template...')
         self._worker.start()
@@ -176,6 +183,35 @@ class ProtocolBrowser(QDialog):
         self.refreshButton.setEnabled(True)
         self.closeButton.setEnabled(True)
         self._selection_changed()
+
+    def insert_clicked(self):
+        tid, pid = self.selected_id(), self.selected_protocol_id()
+        if self._worker is not None or not tid or not pid or self.snapshot_destination is None:
+            return
+        self._worker = LibraryWorker(prepare_snapshot, self.library, tid, pid,
+                                     self.snapshot_destination, parent=self)
+        self._worker.succeeded.connect(self._insert_succeeded)
+        self._worker.failed.connect(self._insert_failed)
+        self._worker.finished.connect(self._insert_finished)
+        for button in (self.importButton, self.refreshButton, self.deleteButton,
+                       self.editButton, self.insertButton, self.closeButton):
+            button.setEnabled(False)
+        self.treeWidget.setEnabled(False)
+        self.statusLabel.setText('Preparing validated scan snapshot...')
+        self._worker.start()
+
+    def _insert_succeeded(self, _):
+        self.prepared_snapshot = Path(self.snapshot_destination)
+
+    def _insert_failed(self, message):
+        self.statusLabel.setText('Scan preparation rejected')
+        QMessageBox.warning(self, 'Scan preparation rejected', message)
+
+    def _insert_finished(self):
+        self._import_finished()
+        self.treeWidget.setEnabled(True)
+        if self.prepared_snapshot is not None:
+            self.accept()
 
     def delete_clicked(self):
         template_id, protocol_id = self.selected_id(), self.selected_protocol_id()

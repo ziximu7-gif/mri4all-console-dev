@@ -96,7 +96,7 @@ previous record intact. The catalogue still assumes one local writer.
 new output directory containing `execution_candidate.seq`,
 `materialization.json` and `validation.json` only after all existing admission
 checks pass. `preview` calls this method in a temporary directory. This is the
-future scan preparation entry point; no scan is queued or run in this release.
+scan preparation entry point; no hardware execution is authorized by it.
 Stored validation is informational; always regenerate and validate when
 preparing an execution. The initial TE/TR GRE profile and all existing timing,
 trajectory and hardware limitations remain unchanged.
@@ -107,3 +107,17 @@ CLI equivalents (SI seconds):
 uv run --locked python -m sequence_backend.library --library /opt/mri4all/data/sequence_library preview TEMPLATE_ID --set TE=0.006 --set TR=0.03
 uv run --locked python -m sequence_backend.library --library /opt/mri4all/data/sequence_library save-protocol TEMPLATE_ID --name 'GRE TE6 TR30' --set TE=0.006 --set TR=0.03
 ```
+
+
+### Scan drafts
+
+During an exam the Protocol Browser can insert a saved preset into the scan
+queue. The worker regenerates and validates the execution before the UI creates
+an actual ScanTask. The task owns `seq/template.seq`, `seq/execution.seq`,
+`seq/protocol.json`, `seq/materialization.json` and `seq/validation.json`.
+The original template and execution hashes, parameter values and preset ID are
+linked to the task. Drafts are independent of later library changes. Queue
+inspection is read-only for imported tasks in this increment; duplicate or
+remove drafts as needed. No PREPARED marker or acquisition authorization is
+created. Both task scheduling and the legacy acquisition path reject these
+drafts until the unified acquisition backend is implemented.

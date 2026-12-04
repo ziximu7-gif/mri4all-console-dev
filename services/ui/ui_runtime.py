@@ -1,5 +1,6 @@
 import os
 import datetime
+from pathlib import Path
 
 from PyQt5.QtWidgets import *
 from PyQt5.QtGui import *  # type: ignore
@@ -27,6 +28,7 @@ import common.task as task
 from common.constants import *
 from common.config import Configuration, DicomTarget
 from sequences import SequenceBase
+from sequence_backend.snapshot import read_snapshot
 
 
 app = None
@@ -257,52 +259,41 @@ def update_scan_queue_list() -> bool:
 
 
 def create_new_scan(requested_sequence: str, overwrite_name: str = "") -> bool:
-    global system_information
-    global exam_information
-    global patient_information
+    sequence_type = SequenceBase.get_sequence(requested_sequence)
+    return _create_scan(requested_sequence,
+                        overwrite_name or sequence_type.get_readable_name(),
+                        sequence_type.get_default_parameters(),
+                        sequence_type.get_description())
 
-    exam_information.scan_counter += 1
+
+def create_new_imported_scan(snapshot_path, overwrite_name: str = "") -> bool:
+    snapshot = read_snapshot(snapshot_path)
+    return _create_scan(mri4all_defs.IMPORTED_PULSEQ,
+                        overwrite_name or snapshot["name"],
+                        snapshot["parameters_s"],
+                        "Validated Pulseq draft; acquisition not enabled",
+                        pulseq_snapshot=snapshot_path)
+
+
+def _create_scan(requested_sequence, protocol_name, parameters, description,
+                 *, pulseq_snapshot=None) -> bool:
+    """Common queue creation for legacy classes and data-driven Pulseq tasks."""
+    scan_counter = exam_information.scan_counter + 1
     scan_uid = helper.generate_uid()
-
-    if overwrite_name:
-        default_protocol_name = overwrite_name
-    else:
-        default_protocol_name = SequenceBase.get_sequence(
-            requested_sequence
-        ).get_readable_name()
-    default_seq_parameters = SequenceBase.get_sequence(
-        requested_sequence
-    ).get_default_parameters()
-    seq_description = SequenceBase.get_sequence(requested_sequence).get_description()
-
+    exam_snapshot = exam_information.model_copy(update={"scan_counter": scan_counter})
     task_folder = task.create_task(
-        exam_information.id,
-        scan_uid,
-        exam_information.scan_counter,
-        requested_sequence,
-        patient_information,
-        default_seq_parameters,
-        default_protocol_name,
-        system_information,
-        exam_information,
+        exam_information.id, scan_uid, scan_counter, requested_sequence,
+        patient_information, parameters, protocol_name, system_information,
+        exam_snapshot, pulseq_snapshot=pulseq_snapshot,
     )
-
     if not task_folder:
         return False
-
-    # Add entry to the scan queue
-    new_scan = ScanQueueEntry()
-    new_scan.id = scan_uid
-    new_scan.sequence = requested_sequence
-    new_scan.protocol_name = default_protocol_name
-    new_scan.scan_counter = exam_information.scan_counter
-    new_scan.state = "created"
-    new_scan.has_results = False
-    new_scan.folder_name = task_folder
-    new_scan.description = seq_description
-    scan_queue_list.append(new_scan)
-
-    # Check if all entries of the scan queue are up-to-date
+    exam_information.scan_counter = scan_counter
+    scan_queue_list.append(ScanQueueEntry(
+        id=scan_uid, sequence=requested_sequence, protocol_name=protocol_name,
+        scan_counter=scan_counter, state="created", has_results=False,
+        folder_name=task_folder, description=description,
+    ))
     update_scan_queue_list()
     return True
 
@@ -314,7 +305,16 @@ def duplicate_sequence(index: int) -> bool:
 
 def duplicate_sequence_dir(template_path: str) -> bool:
     template_scan_data = task.read_task(template_path)
-    # TODO: Error handling if reading file failed
+    if template_scan_data is None:
+        return False
+    if template_scan_data.sequence == mri4all_defs.IMPORTED_PULSEQ:
+        try:
+            task.read_imported_snapshot(template_path, template_scan_data)
+            return create_new_imported_scan(
+                Path(template_path) / mri4all_taskdata.SEQ, template_scan_data.protocol_name)
+        except Exception:
+            log.exception("Unable to duplicate imported Pulseq draft")
+            return False
 
     if not create_new_scan(
         template_scan_data.sequence, template_scan_data.protocol_name

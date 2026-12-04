@@ -297,3 +297,45 @@ def test_protocol_id_and_manifest_integrity(editable_template):
     path.write_text(json.dumps(edited))
     with pytest.raises(ImportRejected, match='Invalid saved protocol'):
         library.get_protocol(tid, saved['id'])
+
+
+def test_scan_snapshot_independent_of_library(editable_template, tmp_path):
+    from sequence_backend.snapshot import prepare_snapshot, read_snapshot, copy_snapshot, FILES
+    source, library, tid, *_ = editable_template
+    preset = library.save_protocol(tid, 'Draft', {'TE': .007, 'TR': .05})
+    destination = tmp_path / 'draft'
+    result = prepare_snapshot(library, tid, preset['id'], destination)
+    assert result['parameters_s'] == preset['parameters_s']
+    assert sorted(p.name for p in destination.iterdir()) == sorted(FILES)
+    assert (destination / 'template.seq').read_bytes() == source.read_bytes()
+    library.save_protocol(tid, 'Updated', {'TE': .005, 'TR': .03}, protocol_id=preset['id'])
+    library.remove_protocol(tid, preset['id'])
+    library.remove(tid)
+    assert read_snapshot(destination) == result
+    duplicate = tmp_path / 'duplicate'
+    duplicate.mkdir()
+    assert copy_snapshot(destination, duplicate) == result
+
+
+@pytest.mark.parametrize('name', ['template.seq', 'execution.seq', 'protocol.json', 'validation.json', 'materialization.json'])
+def test_scan_snapshot_detects_changed_files(editable_template, tmp_path, name):
+    from sequence_backend.snapshot import prepare_snapshot, read_snapshot
+    _, library, tid, *_ = editable_template
+    preset = library.save_protocol(tid, 'Draft', {})
+    destination = tmp_path / 'draft'
+    prepare_snapshot(library, tid, preset['id'], destination)
+    (destination / name).write_bytes(b'tampered')
+    with pytest.raises(ImportRejected):
+        read_snapshot(destination)
+
+
+def test_failed_snapshot_is_not_published(editable_template, tmp_path):
+    from sequence_backend.snapshot import prepare_snapshot
+    _, library, tid, _, grid, _ = editable_template
+    preset = library.save_protocol(tid, 'Draft', {})
+    grid['status'] = 'blocked'
+    grid['errors'] = ['wrong grid']
+    destination = tmp_path / 'draft'
+    with pytest.raises(ImportRejected):
+        prepare_snapshot(library, tid, preset['id'], destination)
+    assert not destination.exists()

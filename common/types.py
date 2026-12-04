@@ -132,9 +132,19 @@ class AdjustmentSettings(BaseModel):
     gradients: AdjustmentGradients = AdjustmentGradients()
 
 
+class PulseqTaskInfo(BaseModel):
+    """Identity of the immutable imported execution stored in the scan folder."""
+
+    template_id: str
+    protocol_id: str
+    execution_sha256: str
+    status: Literal["validated_draft"] = "validated_draft"
+
+
 class ScanTask(BaseModel):
     id: str = ""
     sequence: str = ""
+    pulseq: Optional[PulseqTaskInfo] = None
     protocol_name: str = ""
     scan_number: int = 0
     system: SystemInformation = SystemInformation()

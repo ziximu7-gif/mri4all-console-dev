@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 import shutil
 import glob
+import tempfile
 
 import common.logger as logger
 
@@ -13,10 +14,12 @@ import common.helper as helper
 from common.constants import *
 from common.types import (
     ScanTask,
+    PulseqTaskInfo,
     ExamInformation,
     PatientInformation,
     SystemInformation,
 )
+from sequence_backend.snapshot import copy_snapshot, read_snapshot
 
 
 def create_task(
@@ -29,75 +32,73 @@ def create_task(
     default_protocol_name: str,
     system_information: SystemInformation,
     exam_information: ExamInformation,
+    *,
+    pulseq_snapshot=None,
 ) -> str:
+    """Publish a complete scan draft, or return an empty string on failure.
+
+    Imported Pulseq drafts have immutable inputs in seq/ and cannot be marked
+    PREPARED until the new acquisition backend is implemented.
     """
-    Creates a new scan task for the given exam ID. Returns empty string on failure.
-    """
-    # New jobs are always created in the ACQ folder. Tasks won't be touched by the acq service until
-    # a file with name PREPARED is found in the folder.
     scan_name = str(exam_id + mri4all_defs.SEP + f"scan_{scan_counter}")
     folder_name = Path(mri4all_paths.DATA_QUEUE_ACQ) / scan_name
-    lock_file = Path(folder_name) / mri4all_files.LOCK
-    task_filename = Path(folder_name) / mri4all_files.TASK
-
+    imported = sequence == mri4all_defs.IMPORTED_PULSEQ
     try:
-        os.mkdir(folder_name)
+        if not exam_id or Path(scan_name).name != scan_name:
+            raise ValueError("Invalid exam ID")
+        if imported != (pulseq_snapshot is not None):
+            raise ValueError("Imported Pulseq requires a validated snapshot")
+        if folder_name.exists() or folder_name.is_symlink():
+            raise FileExistsError(folder_name)
+
+        scan_task = ScanTask(
+            id=scan_id, sequence=sequence, protocol_name=default_protocol_name,
+            scan_number=scan_counter, system=system_information,
+            exam=exam_information, patient=patient_information,
+            parameters=default_seq_parameters,
+        )
+        scan_task.journal.created_at = helper.get_datetime()
+
+        # Stage outside the queue but on the same filesystem. The queue only
+        # sees a complete scan folder; a failure leaves no partial task.
+        with tempfile.TemporaryDirectory(prefix=".scan-stage-", dir=folder_name.parent.parent) as tmp:
+            stage = Path(tmp) / "scan"
+            stage.mkdir()
+            for subfolder in (mri4all_taskdata.SEQ, mri4all_taskdata.RAWDATA,
+                              mri4all_taskdata.DICOM, mri4all_taskdata.TEMP,
+                              mri4all_taskdata.OTHER):
+                (stage / subfolder).mkdir()
+            if imported:
+                snapshot = copy_snapshot(pulseq_snapshot, stage / mri4all_taskdata.SEQ)
+                if snapshot["parameters_s"] != scan_task.parameters:
+                    raise ValueError("Scan parameters differ from execution snapshot")
+                scan_task.pulseq = PulseqTaskInfo(
+                    template_id=snapshot["template_id"],
+                    protocol_id=snapshot["protocol_id"],
+                    execution_sha256=snapshot["execution_sha256"],
+                )
+            with (stage / mri4all_files.TASK).open("w", encoding="utf-8") as task_file:
+                json.dump(scan_task.model_dump(), task_file, indent=4, allow_nan=False)
+            if folder_name.exists() or folder_name.is_symlink():
+                raise FileExistsError(folder_name)
+            stage.rename(folder_name)
     except Exception:
-        log.error(f"Unable to create task folder {folder_name}")
+        log.exception(f"Unable to create scan task {folder_name}")
         return ""
+    return scan_name
 
-    # Create lock file in the folder to prevent other services from accessing it
-    try:
-        lock = helper.FileLock(lock_file)
-    except:
-        # Can't create lock file, so something must be seriously wrong
-        log.error(f"Unable to create lock file {lock_file}")
-        return ""
 
-    # Create new task object that will be written into the json file
-    scan_task = ScanTask()
-    scan_task.id = scan_id
-    scan_task.sequence = sequence
-    scan_task.protocol_name = default_protocol_name
-    scan_task.scan_number = scan_counter
-    scan_task.system = system_information
-    scan_task.exam = exam_information
-    scan_task.patient = patient_information
-    scan_task.parameters = default_seq_parameters
-    scan_task.other = {}
-    scan_task.journal.created_at = helper.get_datetime()
-
-    try:
-        with open(task_filename, "w") as task_file:
-            json.dump(scan_task.model_dump(), task_file, indent=4)
-    except:
-        log.error(f"Unable to scan task file {task_filename}")
-        return ""
-
-    # Create the sub-folders for the scan task
-    current_subfolder = Path(folder_name)
-    try:
-        current_subfolder = Path(folder_name) / mri4all_taskdata.SEQ
-        os.mkdir(current_subfolder)
-        current_subfolder = Path(folder_name) / mri4all_taskdata.RAWDATA
-        os.mkdir(current_subfolder)
-        current_subfolder = Path(folder_name) / mri4all_taskdata.DICOM
-        os.mkdir(current_subfolder)
-        current_subfolder = Path(folder_name) / mri4all_taskdata.TEMP
-        os.mkdir(current_subfolder)
-        current_subfolder = Path(folder_name) / mri4all_taskdata.OTHER
-        os.mkdir(current_subfolder)
-    except Exception:
-        log.error(f"Unable to create sub-folders in task {current_subfolder}")
-        return ""
-
-    try:
-        lock.free()
-    except Exception:
-        log.error(f"Unable to remove lock file {lock_file}")
-        return ""
-
-    return str(scan_name)
+def read_imported_snapshot(folder, scan_task: ScanTask):
+    """Read and verify a draft without needing the original sequence library."""
+    if scan_task is None or scan_task.sequence != mri4all_defs.IMPORTED_PULSEQ or scan_task.pulseq is None:
+        raise ValueError("Not an imported Pulseq task")
+    snapshot = read_snapshot(Path(folder) / mri4all_taskdata.SEQ)
+    for key in ("template_id", "protocol_id", "execution_sha256"):
+        if snapshot[key] != getattr(scan_task.pulseq, key):
+            raise ValueError(f"Scan task snapshot {key} mismatch")
+    if snapshot["parameters_s"] != scan_task.parameters:
+        raise ValueError("Scan task parameter snapshot mismatch")
+    return snapshot
 
 
 def read_task(folder) -> Any:
@@ -195,6 +196,13 @@ def set_task_state(folder: str, state: str, value: bool) -> bool:
     if not Path(folder).is_dir():
         log.error(f"Task folder {folder} does not exist.")
         return False
+
+    if state == mri4all_files.PREPARED and value:
+        scan_task = read_task(folder)
+        if (scan_task is None or scan_task.pulseq is not None
+                or scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ):
+            log.error("Imported Pulseq draft cannot be scheduled before acquisition integration")
+            return False
 
     lock_file = Path(folder) / mri4all_files.LOCK
     if lock_file.is_file():

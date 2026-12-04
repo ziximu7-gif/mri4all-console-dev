@@ -4,6 +4,7 @@ import common.runtime as rt
 
 class mri4all_defs:
     SEP = "#"
+    IMPORTED_PULSEQ = "imported_pulseq"
 
 
 class mri4all_paths:

@@ -214,3 +214,94 @@ def test_protocol_editor_and_persistent_tree(app, gre_template, tmp_path, monkey
     assert library.get(tid)['id'] == tid
     reopened.close()
     editor.close()
+
+
+def test_imported_scan_task_snapshot(gre_template, tmp_path, monkeypatch):
+    from common import task, queue
+    from common.constants import mri4all_defs, mri4all_files, mri4all_paths
+    from common.types import ExamInformation, PatientInformation, SystemInformation
+    from sequence_backend.snapshot import prepare_snapshot
+
+    library = SequenceLibrary(tmp_path / 'library')
+    tid = library.import_template(gre_template)['id']
+    values = {'TE': .0007, 'TR': .003}
+    preset = library.save_protocol(tid, 'Draft GRE', values)
+    source = tmp_path / 'snapshot'
+    expected = prepare_snapshot(library, tid, preset['id'], source)
+    queue_dir = tmp_path / 'acq_queue'
+    queue_dir.mkdir()
+    monkeypatch.setattr(mri4all_paths, 'DATA_QUEUE_ACQ', str(queue_dir))
+    exam = ExamInformation(id='offline-test', scan_counter=1)
+    patient, system = PatientInformation(), SystemInformation()
+
+    def create(counter, parameters=values, sequence=mri4all_defs.IMPORTED_PULSEQ, snapshot=source):
+        return task.create_task(exam.id, str(counter), counter, sequence,
+                                patient, parameters, preset['name'], system, exam,
+                                pulseq_snapshot=snapshot)
+
+    name = create(1)
+    assert name
+    folder = queue_dir / name
+    loaded = task.read_task(folder)
+    assert loaded.pulseq.status == 'validated_draft'
+    assert loaded.pulseq.execution_sha256 == expected['execution_sha256']
+    assert task.read_imported_snapshot(folder, loaded) == expected
+    assert not (folder / mri4all_files.PREPARED).exists()
+    assert not task.set_task_state(str(folder), mri4all_files.PREPARED, True)
+    assert queue.get_scan_ready_for_acq() == ''
+    # Existing task remains usable when the source library is deleted.
+    library.remove_protocol(tid, preset['id'])
+    library.remove(tid)
+    assert task.read_imported_snapshot(folder, task.read_task(folder)) == expected
+    duplicate = create(2, snapshot=folder / 'seq')
+    assert duplicate
+    assert task.read_imported_snapshot(queue_dir / duplicate,
+                                      task.read_task(queue_dir / duplicate)) == expected
+    assert not create(3, parameters={'TE': .0008, 'TR': .003})
+    assert not (queue_dir / 'offline-test#scan_3').exists()
+    assert not create(4, snapshot=None)
+    assert not (queue_dir / 'offline-test#scan_4').exists()
+    (source / 'execution.seq').write_bytes(b'tampered')
+    assert not create(5)
+    assert not (queue_dir / 'offline-test#scan_5').exists()
+    # Old task entry point remains available, without requiring a Pulseq snapshot.
+    legacy = create(6, parameters={}, sequence='legacy_test', snapshot=None)
+    assert legacy and task.read_task(queue_dir / legacy).pulseq is None
+    assert task.set_task_state(str(queue_dir / legacy), mri4all_files.PREPARED, True)
+    assert queue.get_scan_ready_for_acq() == legacy
+
+
+def test_browser_prepares_scan_selection(app, gre_template, tmp_path):
+    from PyQt5.QtCore import QEventLoop, QTimer
+    from PyQt5.QtWidgets import QDialog
+    from services.ui.protocolbrowser import ProtocolBrowser
+    from sequence_backend.snapshot import read_snapshot
+
+    library = SequenceLibrary(tmp_path / 'library')
+    tid = library.import_template(gre_template)['id']
+    values = {'TE': .0007, 'TR': .003}
+    preset = library.save_protocol(tid, 'Draft GRE', values)
+    destination = tmp_path / 'selection'
+    browser = ProtocolBrowser(library=library, snapshot_destination=destination)
+    item = browser.treeWidget.topLevelItem(0)
+    browser.treeWidget.setCurrentItem(item)
+    assert not browser.insertButton.isEnabled()
+    browser.treeWidget.setCurrentItem(item.child(0))
+    assert browser.insertButton.isEnabled()
+    browser.insert_clicked()
+    worker = browser._worker
+    loop = QEventLoop()
+    worker.finished.connect(loop.quit)
+    QTimer.singleShot(30000, loop.quit)
+    if browser._worker is not None:
+        loop.exec_()
+    if browser._worker is not None:
+        worker.wait()
+        app.processEvents()
+    assert browser._worker is None
+    assert browser.result() == QDialog.Accepted
+    assert browser.prepared_snapshot == destination
+    snapshot = read_snapshot(destination)
+    assert snapshot['protocol_id'] == preset['id']
+    assert snapshot['parameters_s'] == values
+    browser.close()
