@@ -46,3 +46,32 @@ The original `.seq` bytes are immutable in the registry. Manifest schema v2
 stores normalized fields, provenance, check results, and registration mode.
 Existing v1 entries or entries registered in a different mode are never
 silently promoted or overwritten. Use a new library during migration.
+
+## Application template library
+
+The existing `Protocol Browser` is the application's Soft Delay template
+manager. Its default directory is `/opt/mri4all/data/sequence_library`, outside
+scan queues and archives. `sequence_backend.library.SequenceLibrary` is the
+same API used by the GUI and CLI. Entries use their source SHA256 as a stable
+ID and store the original `sequence.seq` and a derived `protocol.json`.
+Import uses the pinned libraries to describe and materialize the default
+parameters, then checks static metadata, physical grid, REV (logical read +X),
+and agreement of measured, requested and declared TE/TR within 1 microsecond.
+No external reference matrix or FOV can be supplied to bypass the gate.
+The math bounds shown in the browser are not device limits; endpoint/raster
+validation and all these checks must be repeated for each edited execution.
+
+The first release is for trusted local files and one GUI writer; it does not
+handle patient geometry or authorize acquisition. Removing a template removes
+only the library copy. Future scan tasks must snapshot the selected template
+and execution file before queuing so library edits/removal cannot alter scans.
+
+CLI equivalents (use `--library` before the command):
+
+```sh
+uv run --locked python -m sequence_backend.library --library /opt/mri4all/data/sequence_library import template.seq
+uv run --locked python -m sequence_backend.library --library /opt/mri4all/data/sequence_library list
+```
+
+The existing fixed-file `register` CLI is a diagnostic/research tool, not the
+application's catalogue. It is not exposed by the Protocol Browser.

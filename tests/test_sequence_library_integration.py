@@ -1,0 +1,133 @@
+"""Actual library integration; a tiny physically specified GRE test fixture.
+
+This test is not a scanner sequence design or a device approval.
+"""
+import pytest
+
+from sequence_backend.library import SequenceLibrary
+from sequence_backend.registry import ImportRejected, official_pypulseq
+from sequence_backend.soft_delay import materialize, provider
+
+
+@pytest.fixture
+def gre_template(tmp_path):
+    pp = official_pypulseq()
+    # Import the provider first: it changes PyPulseq global defaults.
+    provider()
+
+    # Explicit fixture settings, independent of global defaults.
+    system = pp.Opts(
+        grad_raster_time=10e-6,
+        block_duration_raster=10e-6,
+        rf_raster_time=1e-6,
+        adc_raster_time=100e-9,
+        rf_dead_time=0,
+        rf_ringdown_time=0,
+        adc_dead_time=0,
+        max_grad=40,
+        grad_unit='mT/m',
+        max_slew=170,
+        slew_unit='T/m/s',
+    )
+
+    seq = pp.Sequence(system=system)
+    rf = pp.make_block_pulse(flip_angle=.25, duration=100e-6, use='excitation', system=system)
+    gx_pre = pp.make_trapezoid(channel='x', amplitude=-81250, rise_time=50e-6,
+                              flat_time=150e-6, fall_time=50e-6, system=system)
+    gy_pre = pp.make_trapezoid(channel='y', amplitude=-25000, rise_time=50e-6,
+                              flat_time=150e-6, fall_time=50e-6, system=system)
+    gx = pp.make_trapezoid(channel='x', amplitude=250000, rise_time=50e-6,
+                          flat_time=80e-6, fall_time=50e-6, system=system)
+    adc = pp.make_adc(num_samples=4, dwell=20e-6, delay=50e-6, system=system)
+    # kx = [-7.5, -2.5, 2.5, 7.5], ky = [-5, 0] cycles/m.
+    # RF center at 50 us, readout zero crossing 90 us into ADC block.
+    # TE = 390 us + d1; d1+d2=610 us; TR=1140 us+d3.
+    for lin in range(2):
+        seq.add_block(rf)
+        seq.add_block(gx_pre, *([gy_pre] if lin == 0 else []))
+        seq.add_block(pp.make_soft_delay('TE', numID=0, offset=-390e-6,
+                                        factor=1, default_duration=200e-6))
+        seq.add_block(gx, adc, pp.make_label('LIN', 'SET', lin))
+        seq.add_block(pp.make_soft_delay('TE', numID=0, offset=1e-3,
+                                        factor=-1, default_duration=410e-6))
+        seq.add_block(pp.make_soft_delay('TR', numID=1, offset=-1140e-6,
+                                        factor=1, default_duration=860e-6))
+    for key, value in {'Name':'library_test_gre', 'FOV':[.2,.2,.01],
+                       'ReconMatrix':[4,2,1], 'EncodedMatrix':[4,2,1],
+                       'EncodedFOV':[.2,.2,.01], 'ReadoutOversamplingFactor':1,
+                       'TrajectoryType':'cartesian', 'TE':590e-6, 'TR':2e-3}.items():
+        seq.set_definition(key, value)
+    ok, errors = seq.check_timing()
+    assert ok, errors
+    source = tmp_path / 'template.seq'
+    seq.write(str(source), create_signature=True, remove_duplicates=False)
+    return source
+
+
+def test_real_template_admission(gre_template, tmp_path):
+    source = gre_template
+    data = source.read_bytes()
+    library = SequenceLibrary(tmp_path / 'library')
+    entry = library.import_template(source)
+    assert entry['metadata']['recon_matrix'] == [4,2,1]
+    assert entry['default_grid']['readout_center_convention'] == 'symmetric_center'
+    assert entry['default_materialization']['physical_timing_s'] == pytest.approx({'TE':590e-6, 'TR':2e-3}, abs=1e-9)
+    assert entry['verification']['hardware'] == 'not_checked'
+    assert source.read_bytes() == library.template_path(entry['id']).read_bytes() == data
+    assert SequenceLibrary(library.root).list() == [entry]
+
+
+def test_real_fixed_file_rejected(gre_template, tmp_path):
+    output = tmp_path / 'fixed'
+    materialize(gre_template, output, {})
+    library = SequenceLibrary(tmp_path / 'library')
+    with pytest.raises(ImportRejected, match='No Soft Delay extension'):
+        library.import_template(output / 'execution_candidate.seq')
+    assert library.list() == []
+
+
+@pytest.fixture(scope='module')
+def app():
+    from PyQt5.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def test_protocol_browser_import_and_remove(app, gre_template, tmp_path, monkeypatch):
+    from PyQt5.QtCore import QEventLoop, QTimer
+    from PyQt5.QtWidgets import QMessageBox
+    from services.ui.protocolbrowser import ProtocolBrowser
+
+    library = SequenceLibrary(tmp_path / 'library')
+    browser = ProtocolBrowser(library=library)
+    assert browser.treeWidget.topLevelItemCount() == 0
+    assert not browser.deleteButton.isEnabled()
+    failures = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: failures.append(args[-1]))
+    monkeypatch.setattr(QMessageBox, 'critical', lambda *args: failures.append(args[-1]))
+    browser.start_import(str(gre_template))
+    worker = browser._worker
+    loop = QEventLoop()
+    worker.finished.connect(loop.quit)
+    QTimer.singleShot(30000, loop.quit)
+    if browser._worker is not None:
+        loop.exec_()
+    # Do not destroy a QThread while running even if the test times out.
+    if browser._worker is not None:
+        worker.wait()
+        app.processEvents()
+    assert not failures, failures
+    assert browser._worker is None
+    assert browser.treeWidget.topLevelItemCount() == 1
+    assert browser.deleteButton.isEnabled()
+    assert 'library_test_gre' in browser.details.toPlainText()
+    assert 'Not approved for acquisition' in browser.details.toPlainText()
+    # Reopen the same persistent library, as after restarting the application.
+    reopened = ProtocolBrowser(library=SequenceLibrary(library.root))
+    assert reopened.treeWidget.topLevelItemCount() == 1
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args: QMessageBox.Yes)
+    reopened.delete_clicked()
+    assert reopened.treeWidget.topLevelItemCount() == 0
+    assert gre_template.exists()
+    assert library.list() == []
+    browser.close()
+    reopened.close()

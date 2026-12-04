@@ -1,4 +1,4 @@
-"""Offline Soft Delay worker. Run with the isolated, pinned provider Python.
+"""Offline Soft Delay worker using the pinned project dependencies.
 
 Uses library parsers, duration adjustment and serialization, not custom RF or
 waveform design. The first materialization profile is aligned single-echo GRE

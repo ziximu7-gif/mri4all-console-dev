@@ -1,8 +1,9 @@
-# Soft Delay pilot worker
+# Soft Delay worker
 
-Run `python -m sequence_backend.soft_delay` with the isolated provider
-interpreter (pypulseqpp 0.0.58, official PyPulseq 1.5.0.post2). No new main
-project dependencies. The regular registry remains fixed-file-only.
+Run `uv run --locked python -m sequence_backend.soft_delay` in the console
+project (pypulseqpp 0.0.58, official PyPulseq 1.5.0.post2). The fixed-file
+research registry remains separate from the application template catalogue.
+Use `sequence_backend.library` or the Protocol Browser for template import.
 
 - `describe SOURCE.seq` exposes the library's hint/default/math limits in
   seconds; an unbounded upper limit is JSON null. These limits are not scanner

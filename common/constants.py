@@ -17,6 +17,7 @@ class mri4all_paths:
     DATA_FAILURE = DATA + "/failure"
     DATA_ARCHIVE = DATA + "/archive"
     DATA_STATE = DATA + "/state"
+    DATA_SEQUENCE_LIBRARY = DATA + "/sequence_library"
 
 
 class mri4all_files:
