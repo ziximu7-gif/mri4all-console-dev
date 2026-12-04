@@ -1,0 +1,49 @@
+# CPU-only, pinned KomaMRI acquisition worker. No sequence generation here.
+using KomaMRI
+using DelimitedFiles
+using SHA
+
+length(ARGS) in (3, 4) || error("Usage: acquire.jl execution.seq output_directory expected_sha256 [lattice|stratified]")
+VERSION == v"1.13.4" || error("Expected Julia 1.13.4")
+pkgversion(KomaMRI) == v"0.15.0" || error("Expected KomaMRI 0.15.0")
+source, output, expected_hash = ARGS[1:3]
+sampling = length(ARGS) == 4 ? ARGS[4] : "lattice"
+bytes2hex(sha256(read(source))) == expected_hash || error("Execution SHA256 mismatch")
+seq = read_seq(source; verify_signature=true)
+_, k = get_kspace(seq)  # physical scanner XYZ, cycles/m
+sampling_times = get_adc_sampling_times(seq)
+starts = get_block_start_times(seq)
+# get_block_start_times may include the end of the sequence; only index blocks.
+active_adc = findall(a -> a.N > 0, seq.ADC)
+size(seq.RF, 1) == 1 || error("Only single RF transmit channel supported")
+active_rf = [b for b in eachindex(seq.DUR) if is_RF_on(seq.RF[1, b])]
+# Use the actual events, not reconstructed timing from sequence definitions.
+labels = get_labels(seq)
+adc_rows = reduce(vcat, [reshape(Float64[b, seq.ADC[b].N,
+    seq.ADC[b].T / (seq.ADC[b].N - 1), seq.ADC[b].Δf, seq.ADC[b].ϕ, labels[b].LIN], 1, 6)
+    for b in active_adc])
+rf_rows = reduce(vcat, [reshape(Float64[b, starts[b] + seq.RF[1, b].delay + seq.RF[1, b].center], 1, 2)
+    for b in active_rf])
+# Share the exact same physics model with benchmark.jl.
+include(joinpath(@__DIR__, "preview_model.jl"))
+obj, phantom_name = preview_phantom(sampling)
+@info "Fixed 3D slab" spins=length(obj) z_min=minimum(obj.z) z_max=maximum(obj.z)
+# Keep the actual initial spin distribution for image-quality diagnosis.
+writedlm(joinpath(output, "phantom_spins.tsv"),
+    hcat(obj.x, obj.y, obj.z, obj.ρ, obj.T1, obj.T2, obj.T2s, obj.Δw), '\t')
+sys, params = preview_system_and_parameters()
+signal = vec(simulate(obj, seq, sys; sim_params=params, verbose=true))
+length(signal) == length(sampling_times) == size(k, 1) || error("ADC sample count mismatch")
+size(k, 2) == 3 || error("Expected scanner XYZ coordinates")
+all(isfinite, signal) && all(isfinite, k) && all(isfinite, sampling_times) || error("Non-finite simulation output")
+bytes2hex(sha256(read(source))) == expected_hash || error("Execution changed during simulation")
+writedlm(joinpath(output, "adc_samples.tsv"), hcat(sampling_times, k, real(signal), imag(signal)), '\t')
+writedlm(joinpath(output, "adc_events.tsv"), adc_rows, '\t')
+writedlm(joinpath(output, "rf_centers.tsv"), rf_rows, '\t')
+open(joinpath(output, "koma_info.txt"), "w") do io
+    println(io, expected_hash)
+    println(io, length(obj))
+    println(io, Threads.nthreads())
+    println(io, dur(seq))
+    println(io, phantom_name)
+end

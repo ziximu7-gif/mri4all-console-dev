@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from .registry import ImportRejected, inspect_file, jsonable, read_bytes
 from .soft_delay import describe, materialize, parse_overrides, select_values
-from .trajectory import audit_file
+from .trajectory import ORIENTED_PROFILE, audit_file
 
 SCHEMA_VERSION = 1
 ENTRY_KIND = "soft_delay_template"
@@ -71,8 +71,12 @@ def validate_execution(path: Path, materialization: dict, template_id: str) -> d
              and grid['static_metadata_status'] == 'passed_static_profile'
              and grid['status'] == 'passed_grid_only',
              'Physical grid validation failed: ' + '; '.join(grid['errors']))
-    _require(grid['rev_disagreements_if_logical_read_is_positive_x'] == 0,
-             'REV disagrees with the initial +X logical readout profile')
+    if grid.get('profile') == ORIENTED_PROFILE:
+        _require(grid['rev_values'] == [0] and grid['acquisition_geometry_status'] == 'not_checked',
+                 'Invalid oriented offline grid report')
+    else:
+        _require(grid['rev_disagreements_if_logical_read_is_positive_x'] == 0,
+                 'REV disagrees with the initial +X logical readout profile')
     # The first profile does not handle parallel imaging calibration readouts.
     ima = recon['acquisition_summary']['label_ranges'].get('IMA', [0, 0])
     _require(ima == [0, 0], 'Parallel calibration/imaging labels not supported')

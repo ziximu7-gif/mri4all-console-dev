@@ -9,7 +9,7 @@
   <layout class="QVBoxLayout" name="verticalLayout">
    <item>
     <widget class="QLabel" name="scopeLabel">
-     <property name="text"><string>Import Soft Delay templates and save validated parameter presets. Saved protocols can be inserted as validated scan drafts during an exam. Acquisition is not enabled.</string></property>
+     <property name="text"><string>Import Soft Delay templates and save validated parameter presets. Saved protocols can be inserted as validated scan drafts during an exam. Double-click a queued draft to run KomaMRI and MRpro (simulation only).</string></property>
      <property name="wordWrap"><bool>true</bool></property>
     </widget>
    </item>

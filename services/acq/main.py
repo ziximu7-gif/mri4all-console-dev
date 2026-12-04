@@ -67,12 +67,16 @@ def process_acquisition(scan_name: str) -> bool:
         move_to_fail(scan_name)
         return False
 
-    log.info(f"Requested sequence: {scan_task.sequence}")
-    # Do not let the legacy path clear or execute a standard Pulseq snapshot.
-    if scan_task.pulseq is not None or scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ:
-        log.error("Imported Pulseq acquisition backend is not implemented")
+    if scan_task is None:
         move_to_fail(scan_name)
         return False
+    log.info(f"Requested sequence: {scan_task.sequence}")
+    # Imported tasks never enter legacy generation, shim, or hardware code.
+    if scan_task.pulseq is not None or scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ:
+        from services.acq.imported import process_imported_task
+        return process_imported_task(
+            os.path.join(mri4all_paths.DATA_ACQ, scan_name), scan_task,
+            communicator.send_status)
     if not (scan_task.sequence in SequenceBase.installed_sequences()):
         log.error(f"Requested sequence not installed. Unable to process.")
         move_to_fail(scan_name)

@@ -807,7 +807,7 @@ class ExaminationWindow(QMainWindow):
                     raise RuntimeError("Unable to create scan draft. See console log.")
                 self.sync_queue_widget(False)
                 self.scroll_queue_end()
-                self.set_status_message("Validated Pulseq draft added; acquisition not enabled")
+                self.set_status_message("Validated Pulseq draft added; double-click to run Koma simulation")
             except Exception as exc:
                 QMessageBox.warning(self, "Insert to queue failed", str(exc))
             finally:
@@ -1138,15 +1138,34 @@ class ExaminationWindow(QMainWindow):
                 snapshot = task.read_imported_snapshot(scan_path, scan_task)
                 report = snapshot["validation"]
                 timing = report["physical_timing_s"]
-                QMessageBox.information(
-                    self, "Imported Pulseq draft",
+                text = (
                     f"{scan_task.protocol_name}\n"
                     f"TE: {timing['TE'] * 1000:g} ms\nTR: {timing['TR'] * 1000:g} ms\n"
-                    f"Duration: {report['duration_s']:g} s\n\n"
+                    f"Sequence duration: {report['duration_s']:g} s\n\n"
                     f"Execution: {Path(scan_path) / mri4all_taskdata.SEQ / 'execution.seq'}\n"
-                    "This draft is immutable. Edit a preset in Protocol Browser and insert a new draft.\n"
-                    "Acquisition is not enabled.",
+                    "The sequence snapshot is immutable.\n"
                 )
+                if scan_entry.state == mri4all_states.CREATED:
+                    from services.ui.koma_preview_dialog import KomaPreviewDialog
+                    dialog = KomaPreviewDialog(text, self)
+                    if dialog.exec_() == QDialog.Accepted:
+                        task.schedule_koma(scan_path, options=dialog.options())
+                        self.sync_queue_widget(False)
+                        self.set_status_message("Koma simulation queued")
+                else:
+                    options = scan_task.pulseq.koma_preview
+                    if options is not None:
+                        text += (f"\nPhantom sampling: {options.sampling}"
+                                 f"\nJulia threads: {options.threads}"
+                                 f"\nWorker timeout: {options.timeout_s} s\n")
+                    if scan_task.pulseq.status == "acquired_raw_only":
+                        text += ("\nRaw acquisition complete; reconstruction not run.\nMRD: "
+                                 + str(Path(scan_path) / mri4all_taskdata.RAWDATA / 'acquisition.mrd'))
+                    elif scan_task.pulseq.status == "reconstructed":
+                        text += "\nMRpro simulation preview complete. Open the image result in a viewer."
+                    else:
+                        text += "\nQueue state: " + scan_entry.state
+                    QMessageBox.information(self, "Imported Pulseq task", text)
             except Exception as exc:
                 QMessageBox.warning(self, "Invalid Pulseq draft", str(exc))
             return
@@ -1641,7 +1660,10 @@ class ExaminationWindow(QMainWindow):
             # Revert the case to the "created" state
             task.set_task_state(scan_path, mri4all_files.PREPARED, False)
         if scan_entry.state == "acq":
-            if task.has_task_state(scan_path, mri4all_files.STOP):
+            if scan_entry.sequence == mri4all_defs.IMPORTED_PULSEQ:
+                # Repeated cancellation of simulation must never restart hardware.
+                task.set_task_state(scan_path, mri4all_files.STOP, True)
+            elif task.has_task_state(scan_path, mri4all_files.STOP):
                 control.restart_device()
             else:
                 task.set_task_state(scan_path, mri4all_files.STOP, True)

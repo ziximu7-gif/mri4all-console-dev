@@ -1,8 +1,8 @@
 """Offline Soft Delay worker using the pinned project dependencies.
 
 Uses library parsers, duration adjustment and serialization, not custom RF or
-waveform design. The first materialization profile is aligned single-echo GRE
-with trapezoids and one ADC per excitation. No registration or scanner approval.
+waveform design. The materialization profile is straight-readout single-echo
+GRE with trapezoids and one ADC per excitation. No scanner approval.
 """
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def describe(source):
 
 
 def measure_gre(seq):
-    """Use library k-space and RF times; narrow logical read axis X profile."""
+    """Measure GRE timing along the physical straight readout axis."""
     import numpy as np
     k, _, exc, ref, adc_times = seq.calculate_kspace()
     exc, adc_times, k = np.asarray(exc), np.asarray(adc_times), np.asarray(k)
@@ -146,13 +146,24 @@ def measure_gre(seq):
     require(np.all(t[:, 0] > exc) and np.all(t[:-1, -1] < exc[1:]),
             'ADC/RF order inconsistent')
     traj = k.reshape(3, n, m)
-    require(np.max(np.ptp(traj[1:], axis=2)) <= 1e-4,
-            'Phase or partition changes during readout: unsupported profile')
+    # Preserve the old X-aligned arithmetic, including its rounding, so
+    # existing saved protocols reproduce the exact same execution bytes.
+    if np.max(np.ptp(traj[1:], axis=2)) <= 1e-4:
+        read = traj[0]
+    else:
+        direction = traj[:, 0, -1] - traj[:, 0, 0]
+        norm = float(np.linalg.norm(direction))
+        require(math.isfinite(norm) and norm > 0, 'Degenerate physical readout direction')
+        direction /= norm
+        read = np.einsum('i,ijk->jk', direction, traj)
+        perpendicular = traj - direction[:, None, None] * read[None, :, :]
+        require(np.max(np.ptp(perpendicular, axis=2)) <= 1e-4,
+                'Readouts not parallel or transverse coordinates change during readout')
     echo_times = []
-    for line, times in zip(traj[0], t):
+    for line, times in zip(read, t):
         diff = np.diff(line)
         require((np.all(diff > 0) or np.all(diff < 0)) and line.min() < 0 < line.max(),
-                'Expected monotonic readout crossing kx=0')
+                'Expected monotonic readout crossing logical k_read=0')
         order = np.argsort(line)
         echo_times.append(np.interp(0.0, line[order], times[order]))
     te, tr = np.asarray(echo_times) - exc, np.diff(exc)

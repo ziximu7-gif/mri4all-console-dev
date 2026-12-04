@@ -10,7 +10,7 @@ from sequence_backend.soft_delay import materialize, provider
 
 
 @pytest.fixture
-def gre_template(tmp_path):
+def gre_template(tmp_path, request):
     pp = official_pypulseq()
     # Import the provider first: it changes PyPulseq global defaults.
     provider()
@@ -31,12 +31,14 @@ def gre_template(tmp_path):
     )
 
     seq = pp.Sequence(system=system)
+    read_axis, phase_axis = {'axial': ('x','y'), 'coronal': ('x','z'),
+                            'sagittal': ('y','z')}[getattr(request, 'param', 'axial')]
     rf = pp.make_block_pulse(flip_angle=.25, duration=100e-6, use='excitation', system=system)
-    gx_pre = pp.make_trapezoid(channel='x', amplitude=-81250, rise_time=50e-6,
+    gx_pre = pp.make_trapezoid(channel=read_axis, amplitude=-81250, rise_time=50e-6,
                               flat_time=150e-6, fall_time=50e-6, system=system)
-    gy_pre = pp.make_trapezoid(channel='y', amplitude=-25000, rise_time=50e-6,
+    gy_pre = pp.make_trapezoid(channel=phase_axis, amplitude=-25000, rise_time=50e-6,
                               flat_time=150e-6, fall_time=50e-6, system=system)
-    gx = pp.make_trapezoid(channel='x', amplitude=250000, rise_time=50e-6,
+    gx = pp.make_trapezoid(channel=read_axis, amplitude=250000, rise_time=50e-6,
                           flat_time=80e-6, fall_time=50e-6, system=system)
     adc = pp.make_adc(num_samples=4, dwell=20e-6, delay=50e-6, system=system)
     # kx = [-7.5, -2.5, 2.5, 7.5], ky = [-5, 0] cycles/m.
@@ -305,3 +307,25 @@ def test_browser_prepares_scan_selection(app, gre_template, tmp_path):
     assert snapshot['protocol_id'] == preset['id']
     assert snapshot['parameters_s'] == values
     browser.close()
+
+
+@pytest.mark.parametrize('gre_template,frame', [
+    ('coronal', [[1,0,0],[0,0,-1],[0,1,0]]),
+    ('sagittal', [[0,0,1],[1,0,0],[0,1,0]]),
+], indirect=['gre_template'])
+def test_oriented_template_offline_admission(gre_template, frame, tmp_path):
+    import numpy as np
+    from services.acq.pulseq_backend import check_profile
+    from sequence_backend.trajectory import ORIENTED_PROFILE
+    original = gre_template.read_bytes()
+    library = SequenceLibrary(tmp_path/'oriented_library')
+    entry = library.import_template(gre_template)
+    assert entry['default_grid']['profile'] == ORIENTED_PROFILE
+    np.testing.assert_allclose(entry['default_grid']['logical_to_scanner'],frame,atol=1e-8,rtol=0)
+    report = library.prepare_execution(entry['id'], {'TE':.0007,'TR':.003},tmp_path/'oriented_execution')
+    assert report['physical_timing_s'] == pytest.approx({'TE':.0007,'TR':.003},abs=1e-9)
+    assert report['grid']['status'] == 'passed_grid_only'
+    np.testing.assert_allclose(report['grid']['logical_to_scanner'],frame,atol=1e-8,rtol=0)
+    assert original == gre_template.read_bytes() == library.template_path(entry['id']).read_bytes()
+    with pytest.raises(ImportRejected,match='editable offline only'):
+        check_profile({'validation':report})

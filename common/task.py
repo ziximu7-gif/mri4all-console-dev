@@ -37,8 +37,8 @@ def create_task(
 ) -> str:
     """Publish a complete scan draft, or return an empty string on failure.
 
-    Imported Pulseq drafts have immutable inputs in seq/ and cannot be marked
-    PREPARED until the new acquisition backend is implemented.
+    Imported Pulseq drafts have immutable inputs in seq/; only schedule_koma
+    may authorize the explicit simulation request.
     """
     scan_name = str(exam_id + mri4all_defs.SEP + f"scan_{scan_counter}")
     folder_name = Path(mri4all_paths.DATA_QUEUE_ACQ) / scan_name
@@ -99,6 +99,47 @@ def read_imported_snapshot(folder, scan_task: ScanTask):
     if snapshot["parameters_s"] != scan_task.parameters:
         raise ValueError("Scan task parameter snapshot mismatch")
     return snapshot
+
+
+def schedule_koma(folder, *, raw_only=False, options=None):
+    """Explicitly queue an imported draft for CPU simulation, never hardware.
+
+    Publish the request and PREPARED marker while holding the existing queue
+    lock. No other API needs to authorize imported tasks for acquisition.
+    """
+    from services.acq.pulseq_backend import check_profile
+    from common.koma_preview import (KomaPreviewOptions, default_koma_preview,
+                                     validate_cpu_capacity)
+
+    options = (default_koma_preview() if options is None
+               else KomaPreviewOptions.model_validate(options))
+    options = validate_cpu_capacity(options)
+
+    folder = Path(folder)
+    if folder.is_symlink() or folder.parent.resolve() != Path(mri4all_paths.DATA_QUEUE_ACQ).resolve():
+        raise ValueError("Only drafts in the acquisition queue may be scheduled")
+    lock_file = folder / mri4all_files.LOCK
+    lock_file.touch(exist_ok=False)
+    try:
+        scan_task = read_task(folder)
+        snapshot = read_imported_snapshot(folder, scan_task)
+        check_profile(snapshot)
+        if (scan_task.pulseq.status != "validated_draft"
+                or any((folder / state).exists() for state in (
+                    mri4all_files.PREPARED, mri4all_files.EDITING, mri4all_files.STOP))
+                or any((folder / mri4all_taskdata.RAWDATA).iterdir())):
+            raise ValueError("Only an unscheduled, empty imported draft can be simulated")
+        scan_task.pulseq.acquisition_mode = "koma_raw_only" if raw_only else "koma_mrpro"
+        scan_task.pulseq.koma_preview = options
+        scan_task.journal.prepared_at = helper.get_datetime()
+        # Atomic scan.json update, then make the task visible to the acq loop.
+        with tempfile.TemporaryDirectory(prefix=".schedule-", dir=folder) as tmp:
+            candidate = Path(tmp) / mri4all_files.TASK
+            candidate.write_text(json.dumps(scan_task.model_dump(), indent=4, allow_nan=False), encoding="utf-8")
+            candidate.replace(folder / mri4all_files.TASK)
+        (folder / mri4all_files.PREPARED).touch(exist_ok=False)
+    finally:
+        lock_file.unlink()
 
 
 def read_task(folder) -> Any:
@@ -201,7 +242,7 @@ def set_task_state(folder: str, state: str, value: bool) -> bool:
         scan_task = read_task(folder)
         if (scan_task is None or scan_task.pulseq is not None
                 or scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ):
-            log.error("Imported Pulseq draft cannot be scheduled before acquisition integration")
+            log.error("Imported Pulseq tasks must use the explicit Koma scheduling interface")
             return False
 
     lock_file = Path(folder) / mri4all_files.LOCK

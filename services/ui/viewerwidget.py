@@ -205,7 +205,36 @@ class ViewerWidget(QWidget):
         elif viewer_mode == "plot":
             self.load_pickled_plot(file_path, task)
             return True
+        elif viewer_mode == "image":
+            return self.load_image_array(file_path)
         else:
+            self.set_empty_viewer()
+            self.viewer_mode = "empty"
+            return False
+
+    def load_image_array(self, file_path):
+        """View a numerical simulation preview without DICOM or pickle."""
+        try:
+            image = np.load(file_path, allow_pickle=False)
+            if (not isinstance(image, np.ndarray) or image.ndim != 2
+                    or image.dtype.kind not in "fiu" or image.size == 0
+                    or not np.all(np.isfinite(image)) or np.any(image < 0)):
+                raise ValueError("Expected a finite 2D magnitude image")
+            fig = Figure(figsize=(5, 5), facecolor="black", layout="constrained")
+            ax = fig.subplots()
+            ax.imshow(image, cmap="gray", origin="lower", interpolation="nearest")
+            ax.set_title("Simulated magnitude (not patient geometry)", color="white", fontsize=9)
+            ax.set_axis_off()
+            canvas = FigureCanvasQTAgg(fig)
+            self.widget = QWidget()
+            layout = QVBoxLayout(self.widget)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(canvas)
+            layout.addWidget(NavigationToolbar2QT(canvas, self))
+            self.layout().addWidget(self.widget)
+            return True
+        except Exception:
+            log.exception("Unable to load magnitude image")
             self.set_empty_viewer()
             self.viewer_mode = "empty"
             return False

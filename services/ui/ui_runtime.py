@@ -271,7 +271,7 @@ def create_new_imported_scan(snapshot_path, overwrite_name: str = "") -> bool:
     return _create_scan(mri4all_defs.IMPORTED_PULSEQ,
                         overwrite_name or snapshot["name"],
                         snapshot["parameters_s"],
-                        "Validated Pulseq draft; acquisition not enabled",
+                        "Validated Pulseq draft; double-click to run Koma simulation",
                         pulseq_snapshot=snapshot_path)
 
 

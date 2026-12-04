@@ -117,7 +117,8 @@ an actual ScanTask. The task owns `seq/template.seq`, `seq/execution.seq`,
 `seq/protocol.json`, `seq/materialization.json` and `seq/validation.json`.
 The original template and execution hashes, parameter values and preset ID are
 linked to the task. Drafts are independent of later library changes. Queue
-inspection is read-only for imported tasks in this increment; duplicate or
-remove drafts as needed. No PREPARED marker or acquisition authorization is
-created. Both task scheduling and the legacy acquisition path reject these
-drafts until the unified acquisition backend is implemented.
+inspection is read-only for imported tasks; duplicate or remove drafts as
+needed. Insert creates no PREPARED marker. Double-clicking an imported draft
+and choosing Run Koma simulation explicitly schedules `koma_mrpro`.
+Imported tasks bypass the legacy acquisition interpreter and hardware path.
+See `simulation/koma/README.md` for the CPU preview limits and MRD contract.

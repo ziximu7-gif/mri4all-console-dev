@@ -128,6 +128,11 @@ class ProtocolBrowser(QDialog):
                 lines.append(f"{param['hint']}: {param['default_s']*1000:g} ms "
                              f"({param['min_s']*1000:g} ms to {upper})")
             lines += ['', 'Default timing, metadata and Cartesian grid checks passed.']
+        grid = preset['validation']['grid'] if preset is not None else record['default_grid']
+        if grid.get('profile') == 'oriented_single_plane_cartesian_grid_v1':
+            lines += ['', 'Physical ADC encoding frame (scanner XYZ, columns read/phase/normal):']
+            lines += ['  ' + ' '.join(f'{v:+.6f}' for v in row) for row in grid['logical_to_scanner']]
+            lines += ['Slice position and RF selection not verified; oriented Koma preview not enabled.']
         lines += ['Not approved for acquisition. Simulation and hardware are not checked.', '',
                   f"Template SHA256: {record['id']}"]
         self.details.setPlainText('\n'.join(lines))

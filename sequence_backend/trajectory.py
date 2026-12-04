@@ -1,9 +1,10 @@
-"""Offline aligned Cartesian grid audit; never grants scan admission.
+"""Offline Cartesian grid audit; never grants scan admission.
 
-The library calculates the trajectory. This module checks it against an
-explicit encoded matrix/FOV in logical read/phase/partition order, initially
-assuming the corresponding scanner axes are X/Y/Z (signs are reported). No
-rotation, coordinate rounding, phase correction or geometry inference.
+Keep the original aligned-grid report for existing snapshots. For a fixed
+nonaligned single-plane acquisition, also support a label-conditioned fit
+of the physical encoding frame. A fitted ADC plane is not a slice
+prescription: RF selection, position and patient coordinates are unverified.
+No rotation of the execution file, coordinate snapping or phase correction.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from .registry import (ImportRejected, RASTERS, inspect_bytes, jsonable,
                        official_pypulseq, preflight, read_bytes)
 
 PROFILE = 'aligned_full_cartesian_grid_v1'
+ORIENTED_PROFILE = 'oriented_single_plane_cartesian_grid_v1'
 # Experimental software comparison threshold, in units of one k-space cell.
 GRID_TOLERANCE_CELLS = 1e-3
 
@@ -132,6 +134,111 @@ def audit_grid(k_adc, counts, labels, encoded_matrix, encoded_fov_m):
     }
 
 
+def audit_oriented_grid(k_adc, counts, labels, encoded_matrix, encoded_fov_m):
+    """Fit a right-handed encoding frame to a complete single-plane grid.
+
+    LIN determines the positive phase axis; chronological ADC order determines
+    the positive read axis (REV must be zero). Both readout-center conventions
+    are checked. The fit is constrained to orthonormal axes, not a free affine
+    warp. Compare every original sample in that frame to its nominal location.
+    No translation is fitted. The normal is a cross product, not an RF slice
+    position or a statement about patient geometry. This is offline only.
+    """
+    nx, ny, nz = map(int, integer_vector(encoded_matrix, 3, 'EncodedMatrix'))
+    fov = np.asarray(encoded_fov_m, dtype=float)
+    require(nx >= 2 and ny >= 2 and nz == 1,
+            'Oriented audit requires a complete single-plane Cartesian grid')
+    require(fov.shape == (3,) and np.all(np.isfinite(fov)) and np.all(fov > 0),
+            'Invalid encoded FOV')
+    require(len(counts) == ny and np.all(integer_vector(counts, ny, 'ADC counts') == nx),
+            'Incomplete or inconsistent oriented ADC readouts')
+    require('LIN' in labels, 'Missing LIN label for oriented grid')
+    lin = integer_vector(labels['LIN'], ny, 'LIN')
+    require(sorted(lin.tolist()) == list(range(ny)), 'Duplicate LIN or incomplete oriented grid')
+    par = integer_vector(labels.get('PAR', np.zeros(ny)), ny, 'PAR')
+    rev = integer_vector(labels.get('REV', np.zeros(ny)), ny, 'REV')
+    require(np.all(par == 0) and np.all(rev == 0),
+            'Oriented audit currently requires PAR=0 and REV=0')
+    k = np.asarray(k_adc, dtype=float)
+    require(k.shape == (3, ny*nx) and np.all(np.isfinite(k)),
+            'Invalid or nonfinite oriented ADC trajectory')
+
+    candidates = []
+    for convention, center in (('integer_center', nx//2), ('symmetric_center', (nx-1)/2)):
+        x = np.broadcast_to(np.arange(nx) - center, (ny, nx))
+        y = np.broadcast_to((lin - ny//2)[:, None], (ny, nx))
+        expected = np.stack((x, y, np.zeros_like(x)), axis=-1).reshape(-1, 3)
+        design = expected[:, :2] / fov[:2]
+        # Orthogonal Procrustes fit, preserving physical scale. Maximizing
+        # trace(R.T @ (k @ design)) gives the best orthonormal two-column
+        # frame in cycles/m. Fitting unconstrained scales/shear is forbidden.
+        try:
+            u, singular, vh = np.linalg.svd(k @ design, full_matrices=False)
+        except np.linalg.LinAlgError as exc:
+            raise ImportRejected('Cannot fit oriented Cartesian frame') from exc
+        if not np.all(np.isfinite(singular)) or singular[-1] <= 0:
+            continue
+        axes = u @ vh
+        frame = np.column_stack((axes, np.cross(axes[:, 0], axes[:, 1])))
+        observed = (k.T @ frame) * fov
+        residual = np.max(np.abs(observed - expected), axis=0)
+        if np.all(np.isfinite(residual)):
+            candidates.append((float(np.max(residual)), convention, center, frame, residual))
+    require(bool(candidates), 'Degenerate oriented encoding frame')
+    _, convention, center, frame, residual = min(candidates, key=lambda row: row[0])
+    errors = [f'{axis} logical grid residual exceeds tolerance'
+              for axis, error in zip(('read', 'phase', 'normal'), residual)
+              if error > GRID_TOLERANCE_CELLS]
+    return {
+        'profile': ORIENTED_PROFILE,
+        'status': 'blocked' if errors else 'passed_grid_only',
+        'errors': errors,
+        'encoded_matrix': [nx, ny, nz],
+        'encoded_fov_m': fov.tolist(),
+        'readouts': ny,
+        'adc_samples': ny*nx,
+        'unique_lin_par_pairs': ny,
+        'logical_to_scanner': frame.tolist(),
+        'frame_source': 'fit_to_physical_adc_samples_and_lin_rev',
+        'frame_column_order': ['read', 'phase', 'normal'],
+        'origin_scope': 'centered_kspace_grid_only_no_spatial_position_inference',
+        'readout_center_convention': convention,
+        'zero_crossing_index_ascending_nominal': float(center),
+        'max_grid_error_cells_logical_xyz': residual.tolist(),
+        'max_grid_error_cycles_m_logical_xyz': (residual/fov).tolist(),
+        'tolerance_cells': GRID_TOLERANCE_CELLS,
+        'rev_values': [0],
+        'acquisition_geometry_status': 'not_checked',
+        'limitations': ['Frame inferred from the ADC encoding grid; slice-select gradient and RF position not validated.',
+                        'Normal is right-handed by construction; not patient orientation or a prescription.',
+                        'No acquisition admission; all physical samples and source bytes are unchanged.'],
+    }
+
+
+def audit_cartesian_grid(k_adc, counts, labels, matrix, fov):
+    """Retain the original report on success; try the oriented 2D profile otherwise.
+
+    Do not bypass an aligned REV disagreement: callers still reject it using
+    the original report. Invalid metadata/labels must pass the new profile's
+    own independent checks before it can return a passed status.
+    """
+    try:
+        aligned = audit_grid(k_adc, counts, labels, matrix, fov)
+    except ImportRejected:
+        aligned = None
+    if aligned is not None and aligned['status'] == 'passed_grid_only':
+        return aligned
+    try:
+        oriented = audit_oriented_grid(k_adc, counts, labels, matrix, fov)
+    except ImportRejected:
+        if aligned is not None:
+            return aligned
+        raise
+    if oriented['status'] == 'passed_grid_only' or aligned is None:
+        return oriented
+    return aligned
+
+
 def audit_file(source, *, reference_matrix=None, reference_fov=None):
     data = read_bytes(source)
     version, rasters = preflight(data)
@@ -177,7 +284,7 @@ def audit_file(source, *, reference_matrix=None, reference_fov=None):
         k, _, _, _, t_adc = seq.calculate_kspace()
         require(np.asarray(t_adc).shape == (sum(counts),) and np.all(np.isfinite(t_adc)),
                 'Invalid ADC sample times')
-        report = audit_grid(k, counts, seq.evaluate_labels(evolution='adc'), matrix, fov)
+        report = audit_cartesian_grid(k, counts, seq.evaluate_labels(evolution='adc'), matrix, fov)
     report.update(source_sha256=info['sha256'], geometry_source=geometry_source,
                   static_metadata_status=static['status'],
                   static_metadata_errors=static['errors'],

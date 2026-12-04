@@ -123,3 +123,18 @@ def test_measure_rejects_outside_profile(failure):
         seq.t[-1] += .001
     with pytest.raises(ImportRejected):
         measure_gre(seq)
+
+
+@pytest.mark.parametrize('frame', [
+    np.array([[1.,0.,0.],[0.,0.,-1.],[0.,1.,0.]]),
+    np.array([[0.,0.,1.],[1.,0.,0.],[0.,1.,0.]]),
+    np.array([[.6,-.8,0.],[.8,.6,0.],[0.,0.,1.]]),
+])
+def test_measure_rotated_readout_preserves_raw_trajectory(frame):
+    seq = FakeGRE()
+    seq.k = frame @ seq.k
+    original = seq.k.copy()
+    actual, physics = measure_gre(seq)
+    assert actual == pytest.approx({'TE': .006, 'TR': .03003})
+    np.testing.assert_array_equal(physics[0], original)
+    np.testing.assert_array_equal(seq.k, original)

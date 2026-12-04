@@ -67,6 +67,16 @@ def process_reconstruction(scan_name: str) -> bool:
         move_to_fail(scan_name)
         return False
 
+    if scan_task is None:
+        move_to_fail(scan_name)
+        return False
+
+    if scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ:
+        from services.recon.imported import process_imported_reconstruction
+        return process_imported_reconstruction(
+            mri4all_paths.DATA_RECON + "/" + scan_name, scan_task
+        )
+
     scan_task.journal.reconstruction_start = helper.get_datetime()
     task.write_task(mri4all_paths.DATA_RECON + "/" + scan_name, scan_task)
     try:
