@@ -30,7 +30,17 @@ from sequence_backend.slice_position import (_read_sequence, _validated_default,
 from sequence_backend.snapshot import require
 
 CENTER_DEFINITION = 'MRI4ALLFOVCenterScannerM'
+FRAME_DEFINITION = 'MRI4ALLFOVFrameScanner'
+OBLIQUE_STATUS = 'passed_oblique_rf_adc_fov_offline'
 FOV_GEOMETRY_SCOPE = 'synthetic orthogonal RF and ADC FOV centre; not patient geometry'
+OBLIQUE_GEOMETRY_SCOPE = 'synthetic rotated RF and ADC FOV centre; not patient geometry'
+
+
+def fov_geometry_scope(record):
+    if record.get('status') == OBLIQUE_STATUS:
+        return OBLIQUE_GEOMETRY_SCOPE
+    require(record.get('status') == 'passed_orthogonal_rf_adc_fov', 'Unknown FOV audit status')
+    return FOV_GEOMETRY_SCOPE
 PHASE_ATOL_RAD = 3e-4  # includes six-significant-digit serialized scalar fields
 AFFINE_ATOL_RAD = 1e-6
 
@@ -136,16 +146,23 @@ def audit_fov_execution(path, snapshot, *, events=None):
     ADC event phases, frame, trajectory and exact signed execution identity.
     """
     seq = _read_sequence(path)
+    declared_frame = None
+    if FRAME_DEFINITION in seq.definitions:
+        require(CENTER_DEFINITION in seq.definitions, 'Rotated frame requires FOV centre')
+        raw = np.asarray(seq.definitions[FRAME_DEFINITION])
+        require(raw.shape == (9,), 'Rotated frame must contain nine row-major numbers')
+        from sequence_backend.slice_geometry import proper_rotation
+        declared_frame = proper_rotation(raw.reshape(3,3))
     if CENTER_DEFINITION not in seq.definitions:
         return None
-    require(set(seq.definitions) <= SUPPORTED_DEFINITIONS | {CENTER_DEFINITION},
+    require(set(seq.definitions) <= SUPPORTED_DEFINITIONS | {CENTER_DEFINITION,FRAME_DEFINITION},
             'Unsupported FOV sequence definitions')
-    frame = check_shared_preview_profile(snapshot)
+    frame = check_shared_preview_profile(snapshot,prescribed_frame=declared_frame)
     center = _centre(seq.definitions[CENTER_DEFINITION],frame,snapshot['validation']['metadata'])
-    normal = np.abs(frame[:,2])
+    normal = np.abs(frame[:,2]) if declared_frame is None else frame[:,2]
     offset = float(normal @ center)
     geometry = audit_slice_file(path,normal,offset)
-    check_shared_slice(snapshot,geometry)
+    check_shared_slice(snapshot,geometry,prescribed_frame=declared_frame)
     if events is None:
         events = load_adc_events(path,snapshot)
     require(events.execution_sha256 == snapshot['execution_sha256'], 'FOV ADC execution identity mismatch')
@@ -153,16 +170,17 @@ def audit_fov_execution(path, snapshot, *, events=None):
     error = check_receiver_reference(events,_rf_center_phases(seq,events,geometry),inplane_center(center,frame))
     require(hashlib.sha256(read_bytes(path)).hexdigest()==snapshot['execution_sha256'],
             'FOV execution changed during audit')
-    return dict(schema_version=1,status='passed_orthogonal_rf_adc_fov',
+    status = 'passed_orthogonal_rf_adc_fov' if declared_frame is None else OBLIQUE_STATUS
+    return dict(schema_version=1,status=status,
                 execution_sha256=snapshot['execution_sha256'],
                 center_scanner_m=center.tolist(),logical_to_scanner=frame.tolist(),
                 max_receiver_phase_error_rad=error,hardware='not_checked')
 
 
-def checked_fov_center(record, snapshot, frame, slice_position):
+def checked_fov_center(record, snapshot, frame, slice_position, *, allow_oblique=False):
     """Bind a validated declaration to the existing independently audited RF plane."""
     require(isinstance(record,dict) and record.get('schema_version') == 1
-            and record.get('status')=='passed_orthogonal_rf_adc_fov'
+            and record.get('status') == (OBLIQUE_STATUS if allow_oblique else 'passed_orthogonal_rf_adc_fov')
             and record.get('execution_sha256')==snapshot['execution_sha256']
             and record.get('hardware')=='not_checked', 'Invalid FOV validation identity')
     require(np.array_equal(record.get('logical_to_scanner'),frame), 'FOV frame mismatch')
@@ -173,6 +191,23 @@ def checked_fov_center(record, snapshot, frame, slice_position):
     require(abs(float(frame[:,2] @ (center-np.asarray(slice_position)))) <= PLANE_OFFSET_ATOL_M,
             'FOV centre disagrees with RF plane')
     return center
+
+
+def compiled_oblique_prescription(snapshot):
+    """Resolve immutable compiled geometry, not a second planning request.
+
+    This checks the stored metadata and physical ADC fit. A caller authorizing
+    acquisition must also independently re-audit the exact execution file.
+    """
+    record = snapshot['validation'].get('fov_position')
+    require(isinstance(record,dict) and record.get('status') == OBLIQUE_STATUS,
+            'Explicit oblique preview needs a compiled oblique execution')
+    frame = check_shared_preview_profile(snapshot,prescribed_frame=record.get('logical_to_scanner'))
+    center = _centre(record.get('center_scanner_m'),frame,snapshot['validation']['metadata'])
+    normal = frame[:,2]
+    offset = float(normal @ center)
+    checked_fov_center(record,snapshot,frame,normal*offset,allow_oblique=True)
+    return frame, tuple(normal.tolist()), offset
 
 
 def _source_geometry(path,snapshot):

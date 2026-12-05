@@ -5,7 +5,7 @@ from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QLabel,
 
 from common.koma_preview import (KomaPreviewOptions, MAX_PREVIEW_TIMEOUT_S,
                                  available_cpu_count, default_koma_preview,
-                                 SharedWaterPreviewOptions, PreviewOptions,
+                                 SharedWaterPreviewOptions, ObliqueWaterPreviewOptions, PreviewOptions,
                                  check_shared_preview_profile, SHARED_HALF_EXTENT_M)
 
 
@@ -41,6 +41,7 @@ class KomaPreviewDialog(QDialog):
         self.offset_mm.setSuffix(' mm')
         form.addRow('Signed scanner coordinate', self.offset_mm)
         self.shared_profile_note = ''
+        self.oblique_profile_note = ''
         if snapshot is not None:
             try:
                 frame = check_shared_preview_profile(snapshot)
@@ -50,6 +51,22 @@ class KomaPreviewDialog(QDialog):
             except (ValueError, AssertionError, KeyError) as exc:
                 self.shared_profile_note = f'Shared grid not admitted: {exc}. '
                 self.model.model().item(1).setEnabled(False)
+            record = snapshot['validation'].get('fov_position') or {}
+            if record.get('status') == 'passed_oblique_rf_adc_fov_offline':
+                # Explicit compiled-only option; do not allow an axis/offset override.
+                from sequence_backend.fov_position import compiled_oblique_prescription
+                self.model.model().item(0).setEnabled(False)
+                self.model.model().item(1).setEnabled(False)
+                self.model.addItem('Shared 3D water (compiled oblique FOV)', 'oblique_water')
+                self.model.setCurrentIndex(self.model.findData('oblique_water'))
+                try:
+                    _, normal, _ = compiled_oblique_prescription(snapshot)
+                    xyz = ', '.join(f'{v*1000:+.4g}' for v in record['center_scanner_m'])
+                    n = ', '.join(f'{v:+.6g}' for v in normal)
+                    self.oblique_profile_note = f'Centre XYZ: ({xyz}) mm; signed normal: ({n}). '
+                except (ValueError, AssertionError, KeyError, TypeError) as exc:
+                    self.oblique_profile_note = f'Compiled oblique FOV not admitted: {exc}. '
+                    self.model.model().item(self.model.currentIndex()).setEnabled(False)
         self.model.currentIndexChanged.connect(self._update_model)
         self.plane.currentIndexChanged.connect(self._update_offset_range)
         self._update_model()
@@ -70,6 +87,8 @@ class KomaPreviewDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        if self.model.currentData() == 'oblique_water' and not self.model.model().item(self.model.currentIndex()).isEnabled():
+            self.run_button.setEnabled(False)
 
     def _update_offset_range(self):
         axis = self.plane.currentData()
@@ -81,7 +100,11 @@ class KomaPreviewDialog(QDialog):
         self.plane.setEnabled(shared)
         self.offset_mm.setEnabled(shared)
         self._update_offset_range()
-        if shared:
+        if self.model.currentData() == 'oblique_water':
+            self.note.setText('CPU-only fixed 3D water model. ' + self.oblique_profile_note +
+                'Execute the verified compiled FOV. Plane and position are read-only; '
+                'no changes to RF, ADC, gradients or phantom. No scanner hardware.')
+        elif shared:
             self.note.setText('CPU-only fixed 3D water model. ' + self.shared_profile_note +
                 'Select the requested plane and signed coordinate along positive scanner X/Y/Z. '
                 'The RF carrier plane must already match this position; this does not change RF, '
@@ -93,6 +116,8 @@ class KomaPreviewDialog(QDialog):
 
     def options(self) -> PreviewOptions:
         resources = dict(threads=self.threads.value(), timeout_s=self.timeout_s.value())
+        if self.model.currentData() == 'oblique_water':
+            return ObliqueWaterPreviewOptions(**resources)
         if self.model.currentData() == 'shared_water':
             return SharedWaterPreviewOptions(sampling='shared_water', normal_axis=self.plane.currentData(),
                                               offset_mm=self.offset_mm.value(), **resources)

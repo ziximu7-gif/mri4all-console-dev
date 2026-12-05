@@ -82,7 +82,7 @@ def validate_execution(path: Path, materialization: dict, template_id: str) -> d
     _require(ima == [0, 0], 'Parallel calibration/imaging labels not supported')
     result = {'metadata': recon['normalized'], 'grid': grid,
               'name': info['definitions_as_parsed'].get('Name')}
-    if 'MRI4ALLFOVCenterScannerM' in info['definitions_as_parsed']:
+    if {'MRI4ALLFOVCenterScannerM','MRI4ALLFOVFrameScanner'} & set(info['definitions_as_parsed']):
         from sequence_backend.fov_position import audit_fov_execution
         snapshot = dict(execution_sha256=digest, validation=dict(result, duration_s=materialization['duration_s']))
         positioned = audit_fov_execution(path, snapshot)

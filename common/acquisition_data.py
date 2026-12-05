@@ -43,18 +43,20 @@ class AcquisitionData:
     system: AcquisitionSystem
 
 
-def audit_acquisition_grid(k_scanner, metadata, directions, labels, grid=None):
+def audit_acquisition_grid(k_scanner, metadata, directions, labels, grid=None, *, prescribed_frame=None):
     """Validate every physical sample without changing its stored coordinates."""
     nx, ny, nz = map(int, metadata['encoded_matrix'])
     require(nz == 1, 'Only one Cartesian plane is supported')
     k = np.asarray(k_scanner, dtype=float).reshape(-1, 3)
     r = np.asarray(directions, dtype=float)
-    oriented = grid is not None and grid.get('profile') == ORIENTED_PROFILE
-    if oriented:
+    oriented = prescribed_frame is not None or (grid is not None and grid.get('profile') == ORIENTED_PROFILE)
+    if prescribed_frame is not None:
+        from sequence_backend.slice_geometry import check_declared_encoding_frame
+        require(grid is not None, 'Compiled frame needs a verified physical grid')
+        np.testing.assert_array_equal(r, check_declared_encoding_frame(grid,prescribed_frame))
+    elif oriented:
         np.testing.assert_array_equal(r, orthogonal_encoding_frame(grid))
-        checked = k @ r
-    else:
-        checked = k
+    checked = k @ r if oriented else k
     audit = audit_grid(checked.T, [nx]*ny, labels,
                        metadata['encoded_matrix'], metadata['encoded_fov_m'])
     require(audit['status'] == 'passed_grid_only' and audit['positive_x_readouts'] == ny
@@ -115,11 +117,21 @@ def validate_acquisition(a, snapshot):
             require(np.all(v == 0), f'Unsupported active ADC label {name}')
     r = np.asarray(a.logical_to_scanner, dtype=float)
     require(r.shape == (3, 3) and np.all(np.isfinite(r)), 'Invalid logical frame')
-    np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-12, rtol=0)
+    positioned = snapshot['validation'].get('fov_position') or {}
+    prescribed_frame = None
+    if positioned.get('status') == 'passed_oblique_rf_adc_fov_offline':
+        from sequence_backend.fov_position import compiled_oblique_prescription
+        prescribed_frame, _, _ = compiled_oblique_prescription(snapshot)
+        np.testing.assert_array_equal(r,prescribed_frame)
+        np.testing.assert_array_equal(a.position_m,positioned['center_scanner_m'])
+    # The verified declared frame is serialized at nine significant digits;
+    # keep its actual values, without projecting/snapping it to another frame.
+    np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-8 if prescribed_frame is not None else 1e-12, rtol=0)
     require(np.linalg.det(r) > 0, 'Expected right-handed logical frame')
     position = np.asarray(a.position_m, dtype=float)
     require(position.shape == (3,) and np.all(np.isfinite(position)), 'Invalid acquisition position')
-    audit = audit_acquisition_grid(k, m, r, a.labels, snapshot['validation'].get('grid'))
+    audit = audit_acquisition_grid(k, m, r, a.labels, snapshot['validation'].get('grid'),
+                                   prescribed_frame=prescribed_frame)
     require(isinstance(a.system, AcquisitionSystem), 'Missing acquisition system information')
     for value in (a.system.vendor, a.system.model, a.system.geometry_scope,
                   a.system.timestamp_scope, a.system.signal_source):

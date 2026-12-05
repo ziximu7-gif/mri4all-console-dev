@@ -47,10 +47,19 @@ def check_koma_report(snapshot, report):
     require(report['model'].get('fov_position') == positioned, 'FOV report and snapshot disagree')
     require(positioned is None or shared, 'Positioned FOV requires shared-water acquisition')
     if shared:
-        directions, position = check_shared_slice(snapshot, report['model']['slice_geometry'])
+        from sequence_backend.fov_position import OBLIQUE_STATUS, compiled_oblique_prescription, checked_fov_center
+        oblique = positioned is not None and positioned.get('status') == OBLIQUE_STATUS
+        prescribed_frame = None
+        geometry = report['model']['slice_geometry']
+        if oblique:
+            prescribed_frame, normal, offset_m = compiled_oblique_prescription(snapshot)
+            require(np.shape(geometry.get('prescribed_normal')) == (3,)
+                    and np.allclose(geometry['prescribed_normal'],normal,atol=1e-12,rtol=0)
+                    and geometry.get('prescribed_plane_offset_m') == offset_m,
+                    'Oblique RF prescription disagrees with compiled execution')
+        directions, position = check_shared_slice(snapshot, geometry,prescribed_frame=prescribed_frame)
         if positioned is not None:
-            from sequence_backend.fov_position import checked_fov_center
-            position = checked_fov_center(positioned,snapshot,directions,position)
+            position = checked_fov_center(positioned,snapshot,directions,position,allow_oblique=oblique)
         require(report['worker']['phantom'] == SHARED_PHANTOM_NAME
                 and report['worker']['spins'] == 6783
                 and report['runtime_request']['sampling'] == SHARED_SAMPLING
@@ -137,8 +146,8 @@ def check_koma_header(header, fields, report):
     if report['model']['phantom'] == SHARED_PHANTOM_NAME:
         scope = SHARED_GEOMETRY_SCOPE
         if report['model'].get('fov_position') is not None:
-            from sequence_backend.fov_position import FOV_GEOMETRY_SCOPE
-            scope = FOV_GEOMETRY_SCOPE
+            from sequence_backend.fov_position import fov_geometry_scope
+            scope = fov_geometry_scope(report['model']['fov_position'])
         require(fields.get('MRI4ALL.GeometryScope') == scope, 'Missing verified shared geometry scope')
     keys = ('MRI4ALL.AcquisitionBackend', 'MRI4ALL.PhaseConvention', 'MRI4ALL.TrajectorySource')
     r = report['mrd']
@@ -149,7 +158,7 @@ def check_koma_header(header, fields, report):
                 and 'adc_event_ids' in r, 'MRD/report signal convention mismatch')
 
 
-def check_acquisitions(acqs, metadata, directions, *, grid=None, position_m=None):
+def check_acquisitions(acqs, metadata, directions, *, grid=None, position_m=None, prescribed_frame=None):
     nx, ny, nz = metadata['encoded_matrix']
     require(len(acqs) == ny, 'MRD readout count mismatch')
     position_mm = (np.zeros(3) if position_m is None else np.asarray(position_m)*1000).astype(np.float32)
@@ -168,7 +177,8 @@ def check_acquisitions(acqs, metadata, directions, *, grid=None, position_m=None
         require(a.data.shape == (1,nx) and a.traj.shape == (nx,3)
                 and np.all(np.isfinite(a.data)) and np.all(np.isfinite(a.traj)),
                 'Nonfinite or invalid MRD samples')
-        np.testing.assert_array_equal(np.column_stack((a.read_dir,a.phase_dir,a.slice_dir)), directions)
+        np.testing.assert_array_equal(np.column_stack((a.read_dir,a.phase_dir,a.slice_dir)),
+                                      np.asarray(directions,dtype=np.float32))
         np.testing.assert_array_equal(a.position, position_mm)
         lin.append(int(a.idx.kspace_encode_step_1))
     require(sorted(lin) == list(range(ny)), 'Incomplete or duplicate LIN coverage')
@@ -178,7 +188,8 @@ def check_acquisitions(acqs, metadata, directions, *, grid=None, position_m=None
     traj = np.stack([a.traj for a in acqs])
     require(np.max(np.abs(data)) > 0, 'Empty MRD signal')
     k_scanner = (traj.astype(float).reshape(-1,3)/metadata['encoded_fov_m']) @ directions.T
-    audit = audit_acquisition_grid(k_scanner,metadata,directions,{'LIN':lin},grid)
+    audit = audit_acquisition_grid(k_scanner,metadata,directions,{'LIN':lin},grid,
+                                   prescribed_frame=prescribed_frame)
     return data, traj, np.argsort(lin), audit
 
 
@@ -310,11 +321,15 @@ def reconstruct_mrd(path, snapshot, report):
     shared = report['model']['phantom'] == SHARED_PHANTOM_NAME
     position = report['mrd'].get('position_m',[0.,0.,0.])
     geometry_scope = SHARED_GEOMETRY_SCOPE if shared else 'synthetic_single_slice_projection_not_patient_geometry'
+    prescribed_frame = None
     if report['model'].get('fov_position') is not None:
-        from sequence_backend.fov_position import FOV_GEOMETRY_SCOPE
-        geometry_scope = FOV_GEOMETRY_SCOPE
+        from sequence_backend.fov_position import OBLIQUE_STATUS, compiled_oblique_prescription, fov_geometry_scope
+        positioned = report['model']['fov_position']
+        geometry_scope = fov_geometry_scope(positioned)
+        if positioned.get('status') == OBLIQUE_STATUS:
+            prescribed_frame, _, _ = compiled_oblique_prescription(snapshot)
     data, traj, order, audit = check_acquisitions(acqs,m,directions,
-        grid=snapshot['validation']['grid'], position_m=position)
+        grid=snapshot['validation']['grid'], position_m=position, prescribed_frame=prescribed_frame)
     if shared:
         k = (traj.astype(float).reshape(-1,3)/m['encoded_fov_m']) @ directions.T
         shared_normal_phase_bounds(k,directions)
@@ -326,7 +341,7 @@ def reconstruct_mrd(path, snapshot, report):
                        status='reconstructed_simulation_preview', execution_sha256=snapshot['execution_sha256'],
                        mrd_sha256=sha, trajectory_convention=CONVENTION,
                        logical_to_scanner=directions.tolist(), position_m=position,
-                       physical_grid_audit_axes='logical_xyz' if snapshot['validation']['grid'].get('profile') == 'oriented_single_plane_cartesian_grid_v1' else 'scanner_xyz',
+                       physical_grid_audit_axes='logical_xyz' if prescribed_frame is not None or snapshot['validation']['grid'].get('profile') == 'oriented_single_plane_cartesian_grid_v1' else 'scanner_xyz',
                        recon_matrix=m['recon_matrix'], recon_fov_m=m['recon_fov_m'],
                        encoded_matrix=m['encoded_matrix'], encoded_fov_m=m['encoded_fov_m'],
                        image_axis_order='phase_read', data_shape=list(expected_shape),

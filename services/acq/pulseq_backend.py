@@ -64,24 +64,28 @@ def load_execution(path, snapshot):
                 lin=events.labels['LIN'], duration_s=events.duration_s, events=events)
 
 
-def require_verified_mrd_reference(events, positioned=None):
+def require_verified_mrd_reference(events, positioned=None, *, allow_oblique=False):
     if positioned is None:
+        require(not allow_oblique, 'Explicit oblique preview needs a compiled oblique execution')
         require(np.all(events.frequency_hz == 0),
                 'Nonzero ADC frequency offsets require verified in-plane centre before MRD publication')
     else:
         require(positioned.get('execution_sha256') == events.execution_sha256
-                and positioned.get('status') == 'passed_orthogonal_rf_adc_fov',
+                and positioned.get('status') == ('passed_oblique_rf_adc_fov_offline' if allow_oblique
+                                                  else 'passed_orthogonal_rf_adc_fov'),
                 'FOV receiver reference execution mismatch')
 
 
 def koma_acquisition_data(snapshot, directions, samples, adc, events, *, position_m=None,
-                          geometry_scope='synthetic scanner frame only; not patient geometry'):
+                          geometry_scope='synthetic scanner frame only; not patient geometry',
+                          allow_oblique=False):
     """Convert verified Julia TSV data without changing complex phase."""
     positioned = snapshot['validation'].get('fov_position')
-    require_verified_mrd_reference(events,positioned)
+    require_verified_mrd_reference(events,positioned,allow_oblique=allow_oblique)
     if positioned is not None:
-        from sequence_backend.fov_position import FOV_GEOMETRY_SCOPE
-        require(geometry_scope == FOV_GEOMETRY_SCOPE and position_m is not None
+        from sequence_backend.fov_position import fov_geometry_scope
+        require(geometry_scope == fov_geometry_scope(positioned) and position_m is not None
+                and np.array_equal(directions,positioned['logical_to_scanner'])
                 and np.array_equal(position_m,positioned['center_scanner_m']),
                 'MRD position disagrees with verified FOV centre')
     n = len(events.block_ids)
@@ -260,7 +264,7 @@ def run_koma(source, output, expected_hash, *, stop_path=None, timeout_s=900, th
 
 
 def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900, threads=2,
-            sampling='lattice', slice_prescription=None):
+            sampling='lattice', slice_prescription=None, oblique_preview=False):
     """Publish a self-contained MRD acquisition from the task's exact execution.
 
     raw_directory must be the existing empty task rawdata directory. Failures
@@ -271,13 +275,16 @@ def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900,
     """
     validate_worker_options(timeout_s, threads)
     require(sampling in ('lattice','stratified'), 'Use an explicit slice prescription for shared water')
-    shared = slice_prescription is not None
+    require(type(oblique_preview) is bool and not (oblique_preview and slice_prescription is not None),
+            'Compiled oblique preview cannot accept a second slice prescription')
+    shared = slice_prescription is not None or oblique_preview
     require(not shared or sampling == 'lattice', 'Shared water has a fixed lattice; do not request stratification')
     worker_sampling = SHARED_SAMPLING if shared else sampling
     from .mrd import write_mrd
     snapshot_directory, raw_directory = Path(snapshot_directory).resolve(), Path(raw_directory).resolve()
     snapshot = read_snapshot(snapshot_directory)
-    directions = check_shared_preview_profile(snapshot) if shared else check_profile(snapshot)
+    # For oblique mode the frame is resolved only after exact file revalidation.
+    directions = None if oblique_preview else (check_shared_preview_profile(snapshot) if shared else check_profile(snapshot))
     require(raw_directory.is_dir() and not any(raw_directory.iterdir()), 'Raw data directory must be empty')
     source = snapshot_directory / 'execution.seq'
     materialization = json.loads((snapshot_directory / 'materialization.json').read_text())
@@ -290,17 +297,24 @@ def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900,
     reference = load_execution(source, snapshot)
     positioned = validated.get('fov_position')
     require(positioned is None or shared, 'Positioned FOV requires explicit shared-water preview')
-    require_verified_mrd_reference(reference['events'],positioned)
+    require(not oblique_preview or positioned is not None,
+            'Explicit oblique preview needs a compiled oblique execution')
+    require_verified_mrd_reference(reference['events'],positioned,allow_oblique=oblique_preview)
+    prescribed_frame = None
+    if oblique_preview:
+        from sequence_backend.fov_position import compiled_oblique_prescription
+        prescribed_frame, normal, offset_m = compiled_oblique_prescription(snapshot)
+        slice_prescription = (normal,offset_m)
     geometry, position = None, np.zeros(3)
     geometry_scope = SHARED_GEOMETRY_SCOPE if shared else 'synthetic scanner frame only; not patient geometry'
     if shared:
         normal, offset_m = slice_prescription
         geometry = audit_slice_file(source, normal, offset_m)
-        directions, position = check_shared_slice(snapshot, geometry)
+        directions, position = check_shared_slice(snapshot, geometry,prescribed_frame=prescribed_frame)
         if positioned is not None:
-            from sequence_backend.fov_position import FOV_GEOMETRY_SCOPE, checked_fov_center
-            position = checked_fov_center(positioned,snapshot,directions,position)
-            geometry_scope = FOV_GEOMETRY_SCOPE
+            from sequence_backend.fov_position import fov_geometry_scope, checked_fov_center
+            position = checked_fov_center(positioned,snapshot,directions,position,allow_oblique=oblique_preview)
+            geometry_scope = fov_geometry_scope(positioned)
         np.testing.assert_array_equal([r['adc_block_id'] for r in geometry['excitations']],
                                       reference['events'].block_ids)
     with tempfile.TemporaryDirectory(prefix='.koma-acq-', dir=raw_directory.parent) as tmp:
@@ -331,7 +345,7 @@ def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900,
             phase_span = through_plane_phase_span(samples[:, 3], phantom['scanner_bounds_m'])
         phantom['file_sha256'] = hashlib.sha256(phantom_path.read_bytes()).hexdigest()
         acquisition = koma_acquisition_data(snapshot, directions, samples, adc, reference['events'],
-            position_m=position, geometry_scope=geometry_scope)
+            position_m=position, geometry_scope=geometry_scope, allow_oblique=oblique_preview)
         mrd_report = write_mrd(out / 'acquisition.mrd', snapshot, acquisition)
         require(read_snapshot(snapshot_directory) == snapshot, 'Task snapshot changed during acquisition')
         require(stop_path is None or not Path(stop_path).exists(), 'Koma acquisition cancelled')

@@ -85,10 +85,75 @@ def scale_gradient_event(
     return scaled
 
 
+def _rotate_trapezoid_specs(gradients, matrix):
+    """Exact scalar trapezoid sums on each output axis, or fail closed.
+
+    Return (axis, amplitude, delay, rise, flat, fall) specs. Different
+    nonzero timing groups on one output axis need an arbitrary waveform;
+    they are intentionally outside the current imported-GRE profile.
+    """
+    r = np.asarray(matrix, dtype=float)
+    if (r.shape != (3, 3) or not np.all(np.isfinite(r))
+            or not np.allclose(r.T @ r, np.eye(3), atol=1e-8, rtol=0)
+            or abs(np.linalg.det(r)-1.) > 1e-8):
+        raise ValueError('Expected proper rotation, not reflection, scale or shear')
+    groups = {}
+    used = set()
+    for g in gradients:
+        if g is None:
+            continue
+        if g.type != 'trap' or g.channel not in _GRADIENT_AXIS_INDEX:
+            raise ValueError('Exact-trapezoid rotation requires trapezoids')
+        axis = _GRADIENT_AXIS_INDEX[g.channel]
+        if axis in used:
+            raise ValueError('Multiple source gradients on one physical axis')
+        used.add(axis)
+        amp = float(g.amplitude)
+        timing = tuple(float(getattr(g, k)) for k in ('delay','rise_time','flat_time','fall_time'))
+        if not np.all(np.isfinite((amp, *timing))) or min(timing) < 0:
+            raise ValueError('Nonfinite gradient or negative timing')
+        if amp == 0:
+            continue
+        if min(timing[1],timing[3]) <= 0:
+            raise ValueError('Nonzero trapezoid requires positive ramp times')
+        groups.setdefault(timing, np.zeros(3))[axis] = amp
+    rotated = [(timing, r @ amps) for timing, amps in groups.items()]
+    result = []
+    for axis, channel in enumerate(_GRADIENT_AXES):
+        # Only discard roundoff-level cancellation; no raster resampling.
+        terms = [(timing, float(amps[axis])) for timing, amps in rotated
+                 if abs(amps[axis]) > 1e-9]
+        if len(terms) > 1:
+            raise ValueError('Rotation needs arbitrary gradient: incompatible trapezoid timing on '+channel)
+        if terms:
+            timing, amplitude = terms[0]
+            result.append((channel, amplitude, *timing))
+    return result
+
+
+def _transform_exact_trapezoids(gradients, matrix, system):
+    # Use the pinned official constructor rather than the old scale helper:
+    # get_block() trapezoids in PyPulseq 1.5 need not have first/last attributes.
+    from pypulseq import make_trapezoid
+    out = []
+    for channel, amp, delay, rise, flat, fall in _rotate_trapezoid_specs(gradients, matrix):
+        if (abs(amp) > system.max_grad or max(abs(amp)/rise, abs(amp)/fall) > system.max_slew):
+            raise ValueError('Rotated trapezoid exceeds software system gradient/slew limits')
+        g = make_trapezoid(channel=channel, amplitude=amp, delay=delay,
+            rise_time=rise, flat_time=flat, fall_time=fall, system=system)
+        if not np.allclose((g.delay,g.rise_time,g.flat_time,g.fall_time),
+                           (delay,rise,flat,fall), atol=1e-12, rtol=0):
+            raise ValueError('Rotated trapezoid changed timing')
+        out.append(g)
+    return out
+
+
 def transform_gradient_events(
     gradients,
     logical_to_scanner,
     system,
+    *,
+    preserve_trapezoids=False,
 ):
     """
     Transform logical X/Y/Z gradient events
@@ -96,6 +161,9 @@ def transform_gradient_events(
 
     G_scanner = M @ G_logical
     """
+
+    if preserve_trapezoids:
+        return _transform_exact_trapezoids(gradients, logical_to_scanner, system)
 
     contributions = {
         "x": [],

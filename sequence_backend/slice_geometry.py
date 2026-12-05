@@ -55,6 +55,27 @@ def encoding_frame(grid):
     return frame
 
 
+def proper_rotation(value):
+    a = np.asarray(value)
+    require(a.shape == (3, 3) and a.dtype.kind in 'iuf'
+            and np.all(np.isfinite(a)), 'Expected finite numeric 3x3 rotation')
+    a = a.astype(float)
+    require(np.allclose(a.T @ a, np.eye(3), rtol=0, atol=1e-8)
+            and abs(float(np.linalg.det(a)) - 1.) <= 1e-8,
+            'Expected proper rotation, not reflection, scale or shear')
+    return a
+
+
+def check_declared_encoding_frame(grid, prescribed_frame):
+    """Check a declared physical frame against the independently fitted ADC grid."""
+    frame = proper_rotation(prescribed_frame)
+    fitted = encoding_frame(grid)
+    require(np.max(np.linalg.norm(np.cross(fitted.T,frame.T),axis=1)) <= NORMAL_SIN_ATOL
+            and np.all(np.sum(fitted*frame,axis=0)>0),
+            'Declared rotated frame disagrees with actual ADC encoding')
+    return frame
+
+
 def orthogonal_encoding_frame(grid):
     """Canonical signed axis permutation for the orthogonal preview only.
 

@@ -55,20 +55,37 @@ class SharedWaterPreviewOptions(BaseModel):
         return normal, self.offset_mm * 1e-3
 
 
-PreviewOptions = KomaPreviewOptions | SharedWaterPreviewOptions
+class ObliqueWaterPreviewOptions(BaseModel):
+    """Execute the compiled oblique FOV, with no second geometry input."""
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    sampling: Literal['oblique_water'] = 'oblique_water'
+    threads: int = Field(ge=1, le=MAX_PREVIEW_THREADS)
+    timeout_s: int = Field(default=DEFAULT_PREVIEW_TIMEOUT_S, ge=1,
+                           le=MAX_PREVIEW_TIMEOUT_S)
+
+
+PreviewOptions = KomaPreviewOptions | SharedWaterPreviewOptions | ObliqueWaterPreviewOptions
 
 
 def parse_preview_options(options) -> PreviewOptions:
-    if isinstance(options, (KomaPreviewOptions, SharedWaterPreviewOptions)):
+    if isinstance(options, (KomaPreviewOptions, SharedWaterPreviewOptions, ObliqueWaterPreviewOptions)):
         options = options.model_dump()
-    model = (SharedWaterPreviewOptions if isinstance(options, Mapping)
-             and options.get('sampling') == 'shared_water' else KomaPreviewOptions)
+    sampling = options.get('sampling') if isinstance(options, Mapping) else None
+    if sampling == 'oblique_water':
+        model = ObliqueWaterPreviewOptions
+    elif sampling == 'shared_water':
+        model = SharedWaterPreviewOptions
+    else:
+        model = KomaPreviewOptions
     return model.model_validate(options)
 
 
 def preview_acquire_kwargs(options) -> dict:
     """Translate the persisted request into the already verified 4.2c API."""
     options = parse_preview_options(options)
+    if isinstance(options, ObliqueWaterPreviewOptions):
+        return dict(threads=options.threads, timeout_s=options.timeout_s,
+                    sampling='lattice', oblique_preview=True)
     if isinstance(options, SharedWaterPreviewOptions):
         return dict(threads=options.threads, timeout_s=options.timeout_s,
                     sampling='lattice', slice_prescription=options.prescription())
@@ -125,8 +142,11 @@ SHARED_GEOMETRY_SCOPE = 'synthetic orthogonal RF carrier plane; not patient geom
 SHARED_HALF_EXTENT_M = np.array([.020, .018, .016])
 
 
-def check_shared_preview_profile(snapshot):
-    """Only a complete orthogonal plane on the existing CPU resource profile."""
+def check_shared_preview_profile(snapshot, *, prescribed_frame=None):
+    """Shared CPU profile; explicit compiled frames are independently audited.
+
+    Legacy callers omit the frame, retaining the orthogonal gate.
+    """
     v = snapshot['validation']
     m = v['metadata']
     nx, ny, nz = m['encoded_matrix']
@@ -134,16 +154,19 @@ def check_shared_preview_profile(snapshot):
             'Shared water preview requires one complete Cartesian plane')
     require(nx <= MAX_MATRIX and ny <= MAX_MATRIX and 0 < v['duration_s'] <= MAX_DURATION_S,
             'Koma CPU preview limit: encoded matrix <= 256 x 256, duration <= 60 s')
-    return orthogonal_encoding_frame(v['grid'])
+    if prescribed_frame is None:
+        return orthogonal_encoding_frame(v['grid'])
+    from sequence_backend.slice_geometry import check_declared_encoding_frame
+    return check_declared_encoding_frame(v['grid'],prescribed_frame)
 
 
-def check_shared_slice(snapshot, geometry):
+def check_shared_slice(snapshot, geometry, *, prescribed_frame=None):
     """Validate the audited signed prescription; return frame and position in m.
 
     This is carrier-plane geometry, not an independently verified in-plane
     centre, finite-flip slice thickness, or scanner calibration.
     """
-    frame = check_shared_preview_profile(snapshot)
+    frame = check_shared_preview_profile(snapshot,prescribed_frame=prescribed_frame)
     require(geometry['schema_version'] == 1 and geometry['status'] == 'passed_offline_rf_geometry'
             and geometry['execution_sha256'] == snapshot['execution_sha256']
             and geometry['hardware'] == 'not_checked', 'Shared RF audit identity/status mismatch')
@@ -156,10 +179,15 @@ def check_shared_slice(snapshot, geometry):
             and np.linalg.norm(np.cross(normal, frame[:,2])) <= 1e-8
             and isinstance(offset, (int,float)) and not isinstance(offset, bool)
             and np.isfinite(offset), 'Invalid shared slice prescription')
-    # The independent prescription must be aligned with a scanner axis.
-    n = np.rint(normal)
-    require(np.allclose(normal,n,atol=1e-8,rtol=0) and np.count_nonzero(n)==1,
-            'Only exact scanner-axis prescriptions are supported')
+    if prescribed_frame is None:
+        # Existing queue and acquisition gate remains scanner-axis-only.
+        n = np.rint(normal)
+        require(np.allclose(normal,n,atol=1e-8,rtol=0) and np.count_nonzero(n)==1,
+                'Only exact scanner-axis prescriptions are supported')
+    else:
+        n = normal
+        require(np.allclose(n,frame[:,2],atol=1e-8,rtol=0),
+                'Rotated RF prescription disagrees with declared normal')
     position = n * offset
     require(np.all(np.abs(position) <= SHARED_HALF_EXTENT_M), 'Carrier plane outside fixed water volume')
     rows = geometry['excitations']
@@ -222,6 +250,13 @@ def check_preview_request(snapshot, execution_path, options):
     verification of the execution and checks the actual simulated trajectory.
     """
     options = parse_preview_options(options)
+    from sequence_backend.fov_position import OBLIQUE_STATUS, compiled_oblique_prescription
+    positioned = snapshot['validation'].get('fov_position') or {}
+    oblique = isinstance(options, ObliqueWaterPreviewOptions)
+    require(positioned.get('status') != OBLIQUE_STATUS or oblique,
+            'Rotated FOV is offline-only for legacy requests; select compiled oblique preview')
+    require(not oblique or positioned.get('status') == OBLIQUE_STATUS,
+            'Explicit oblique preview needs a compiled oblique execution')
     if isinstance(options, KomaPreviewOptions):
         check_koma_preview_profile(snapshot)
         require(snapshot['validation'].get('fov_position') is None,
@@ -229,16 +264,20 @@ def check_preview_request(snapshot, execution_path, options):
         return None
     from sequence_backend.adc_events import load_adc_events
     from sequence_backend.slice_geometry import audit_slice_file
-    normal, offset_m = options.prescription()
-    # Reject incompatible grid/extent before expensive file interpretation.
-    frame = check_shared_preview_profile(snapshot)
-    n = np.asarray(normal)
-    require(np.array_equal(np.abs(frame[:, 2]), n),
-            'Requested plane does not match the execution ADC normal')
-    require(abs(offset_m) <= float(n @ SHARED_HALF_EXTENT_M),
-            'Requested carrier plane outside fixed water volume')
+    prescribed_frame = None
+    if oblique:
+        prescribed_frame, normal, offset_m = compiled_oblique_prescription(snapshot)
+    else:
+        normal, offset_m = options.prescription()
+        # Reject incompatible grid/extent before expensive file interpretation.
+        frame = check_shared_preview_profile(snapshot)
+        n = np.asarray(normal)
+        require(np.array_equal(np.abs(frame[:, 2]), n),
+                'Requested plane does not match the execution ADC normal')
+        require(abs(offset_m) <= float(n @ SHARED_HALF_EXTENT_M),
+                'Requested carrier plane outside fixed water volume')
     geometry = audit_slice_file(execution_path, normal, offset_m)
-    directions, _ = check_shared_slice(snapshot, geometry)
+    directions, slice_position = check_shared_slice(snapshot, geometry,prescribed_frame=prescribed_frame)
     events = load_adc_events(execution_path, snapshot)
     require(len(events.refocusing_times_s) == 0, 'Unsupported RF refocusing')
     from sequence_backend.fov_position import audit_fov_execution, checked_fov_center
@@ -247,8 +286,7 @@ def check_preview_request(snapshot, execution_path, options):
     if positioned is None:
         require(np.all(events.frequency_hz == 0), 'Unsupported ADC frequency offset without verified FOV centre')
     else:
-        _, slice_position = check_shared_slice(snapshot, geometry)
-        checked_fov_center(positioned,snapshot,directions,slice_position)
+        checked_fov_center(positioned,snapshot,directions,slice_position,allow_oblique=oblique)
     np.testing.assert_array_equal([row['adc_block_id'] for row in geometry['excitations']],
                                   events.block_ids)
     shared_normal_phase_bounds(events.trajectory_cycles_m, directions)
@@ -272,15 +310,32 @@ def check_queued_preview_report(options, report, execution_sha256):
     if options is None or isinstance(options, KomaPreviewOptions):
         require(not shared, 'Shared acquisition requires a persisted shared preview request')
         return
-    require(isinstance(options, SharedWaterPreviewOptions) and shared
+    require(isinstance(options, (SharedWaterPreviewOptions, ObliqueWaterPreviewOptions)) and shared
             and report.get('execution_sha256') == execution_sha256
             and model.get('phantom') == SHARED_PHANTOM_NAME
             and runtime == dict(sampling=SHARED_SAMPLING, threads=options.threads,
                                 timeout_s=options.timeout_s),
             'Acquisition report disagrees with queued shared preview request')
     geometry = model.get('slice_geometry', {})
-    normal, offset_m = options.prescription()
+    from sequence_backend.fov_position import OBLIQUE_STATUS
+    positioned = model.get('fov_position') or {}
+    if isinstance(options, ObliqueWaterPreviewOptions):
+        from sequence_backend.slice_geometry import proper_rotation
+        require(positioned.get('status') == OBLIQUE_STATUS
+                and positioned.get('execution_sha256') == execution_sha256,
+                'Missing compiled oblique acquisition identity')
+        frame = proper_rotation(positioned.get('logical_to_scanner'))
+        center = np.asarray(positioned.get('center_scanner_m'))
+        require(center.shape == (3,) and center.dtype.kind in 'iuf'
+                and np.all(np.isfinite(center)), 'Invalid compiled oblique centre')
+        normal = tuple(frame[:,2].tolist())
+        offset_m = float(frame[:,2] @ center.astype(float))
+    else:
+        require(positioned.get('status') != OBLIQUE_STATUS,
+                'Oblique result requires explicit compiled oblique request')
+        normal, offset_m = options.prescription()
     require(geometry.get('execution_sha256') == execution_sha256
-            and geometry.get('prescribed_normal') == list(normal)
+            and np.shape(geometry.get('prescribed_normal')) == (3,)
+            and np.allclose(geometry['prescribed_normal'],normal,atol=1e-12 if isinstance(options,ObliqueWaterPreviewOptions) else 0.,rtol=0)
             and geometry.get('prescribed_plane_offset_m') == offset_m,
             'Acquisition RF prescription disagrees with queued request')

@@ -106,7 +106,8 @@ def write_mrd(path, snapshot, acquisition):
                     and int(a.channel_mask[0]) == (1 << channels) - 1 and a.trajectory_dimensions == 3
                     and a.center_sample == int(m['center_sample']), 'MRD acquisition header mismatch')
             np.testing.assert_allclose(a.sample_time_us, dwell[i]*1e6, atol=1e-6, rtol=1e-7)
-            np.testing.assert_array_equal(np.column_stack((a.read_dir, a.phase_dir, a.slice_dir)), directions)
+            np.testing.assert_array_equal(np.column_stack((a.read_dir, a.phase_dir, a.slice_dir)),
+                                          directions.astype(np.float32))
             np.testing.assert_array_equal(a.position, position_mm.astype(np.float32))
     k_back = (traj.astype(float).reshape(-1, 3)/fov) @ directions.T
     return dict(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), readouts=ny,
