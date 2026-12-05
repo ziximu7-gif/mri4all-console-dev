@@ -55,6 +55,37 @@ def validate_execution(path: Path, materialization: dict, template_id: str) -> d
     _require(info['sha256'] == digest and info['format_timing_ok'],
              'Execution format/timing validation failed')
     recon = info['reconstruction_metadata']
+    from .localizer import PROFILE_KEY, PROFILE as LOCALIZER_PROFILE, audit_localizer_execution, localizer_grid_report
+    if PROFILE_KEY in info['definitions_as_parsed']:
+        _require(info['definitions_as_parsed'][PROFILE_KEY] == LOCALIZER_PROFILE,
+                 'Unsupported Localizer profile')
+        # Explicit marker selects a separate strict three-plane physical audit.
+        # Never reinterpret a blocked single-plane grid as a successful one.
+        audit = audit_localizer_execution(path)
+        _require(audit['execution_sha256'] == digest,
+                 'Localizer execution SHA256 mismatch')
+        # The static validator returns asdict(CartesianMetadata), with tuple
+        # vectors. The Localizer audit is already a JSON-compatible record,
+        # with list vectors. Compare the same representation, without rounding
+        # or changing any numeric values, and keep both source reports intact.
+        normalized = jsonable(recon['normalized'])
+        _require(isinstance(normalized, dict), 'Localizer normalized metadata missing or invalid')
+        _require(audit['metadata'] == normalized, 'Localizer normalized metadata mismatch')
+        _require(abs(audit['duration_s']-materialization['duration_s']) <= 1e-9,
+                 'Localizer execution duration mismatch: '
+                 f"audit={audit['duration_s']!r} s, materialization={materialization['duration_s']!r} s")
+        for key in ('TE', 'TR'):
+            requested = materialization['requested_s'][key]
+            actual = materialization['physical_timing_s'][key]
+            measured = audit['physical_timing_s'][key]
+            declared = audit['metadata'][key.lower()+'_s']
+            _require(all(math.isfinite(x) and x > 0 for x in (requested,actual,measured,declared))
+                     and abs(actual-measured) <= 1e-9
+                     and abs(measured-requested) <= TIMING_TOLERANCE_S
+                     and abs(measured-declared) <= TIMING_TOLERANCE_S,
+                     f'Localizer {key}: requested, physical and declared timing disagree')
+        return jsonable(dict(metadata=audit['metadata'],grid=localizer_grid_report(audit),
+                    localizer_audit=audit,name=info['definitions_as_parsed'].get('Name')))
     _require(recon['status'] == 'passed_static_profile',
              'Reconstruction metadata blocked: ' + '; '.join(recon['errors']))
     for key in ('TE', 'TR'):
@@ -241,6 +272,12 @@ class SequenceLibrary:
             }
             if 'fov_position' in checks:
                 report['fov_position'] = checks['fov_position']
+            if 'localizer_audit' in checks:
+                report['localizer_audit'] = checks['localizer_audit']
+            from .localizer import PROFILE as LOCALIZER_PROFILE, checked_localizer_validation
+            _require((checked_localizer_validation(report) is not None) ==
+                     (template['default_grid'].get('profile') == LOCALIZER_PROFILE),
+                     'Template and execution profile disagree')
             (candidate / 'validation.json').write_text(
                 json.dumps(report, indent=2, allow_nan=False, ensure_ascii=False) + '\n',
                 encoding='utf-8')
@@ -289,6 +326,10 @@ class SequenceLibrary:
                      and validation['grid']['status'] == 'passed_grid_only'
                      and validation['verification']['hardware'] == 'not_checked',
                      'Invalid saved protocol')
+            from .localizer import PROFILE as LOCALIZER_PROFILE, checked_localizer_validation
+            _require((checked_localizer_validation(validation) is not None) ==
+                     (template['default_grid'].get('profile') == LOCALIZER_PROFILE),
+                     'Saved protocol profile differs from template')
             json.dumps(record, allow_nan=False)
         except (KeyError, TypeError, ValueError) as exc:
             raise ImportRejected(f'Invalid saved protocol: {protocol_id}: {exc}') from exc

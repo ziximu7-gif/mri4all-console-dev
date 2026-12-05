@@ -89,12 +89,13 @@ def reconstruct_groups(path, groups, mrd_report):
     return tuple(images),results
 
 
-def reconstruct_localizer(folder,output):
+def reconstruct_localizer(folder,output, *, execution_path=None, expected_audit=None):
     """Publish three image results together; never modify the acquisition."""
     from matplotlib.figure import Figure
     folder,output=Path(folder),Path(output).absolute()
     require(output.parent.is_dir() and not output.exists() and not output.is_symlink(), 'Choose a new Localizer result directory')
-    report,groups=verify_localizer_acquisition(folder)
+    execution=folder/'execution.seq' if execution_path is None else Path(execution_path)
+    report,groups=verify_localizer_acquisition(folder,execution_path=execution,expected_audit=expected_audit)
     raw=folder/'rawdata'
     images,rows=reconstruct_groups(raw/'acquisition.mrd',groups,report['mrd'])
     with tempfile.TemporaryDirectory(prefix='.localizer-recon-',dir=output.parent) as tmp:
@@ -118,7 +119,7 @@ def reconstruct_localizer(folder,output):
                     reference_fov_mm=report['localizer_audit']['reference_fov_mm'],geometry_scope=GEOMETRY_SCOPE,
                     additional_phase_correction=False,hardware='not_checked')
         (stage/'reconstruction.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n',encoding='utf-8')
-        require(digest(folder/'execution.seq')==report['execution_sha256'] and
+        require(digest(execution)==report['execution_sha256'] and
                 all(digest(raw/name)==report['files_sha256'][name] for name in RAW_FILES)
                 and json.loads((raw/'acquisition.json').read_text())==report,
                 'Acquisition changed during Localizer reconstruction')

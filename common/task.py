@@ -110,9 +110,12 @@ def schedule_koma(folder, *, raw_only=False, options=None):
     from common.koma_preview import (default_koma_preview, parse_preview_options,
                                      validate_cpu_capacity, check_preview_request)
 
-    options = (default_koma_preview() if options is None
-               else parse_preview_options(options))
-    options = validate_cpu_capacity(options)
+    from common.planned_task import (require_committed_plan, planned_preview_options,
+                                     require_planned_options)
+    from common.pulseq_planning import resolve_bound_reference
+
+    if options is not None:
+        options = validate_cpu_capacity(parse_preview_options(options))
 
     folder = Path(folder)
     if folder.is_symlink() or folder.parent.resolve() != Path(mri4all_paths.DATA_QUEUE_ACQ).resolve():
@@ -122,6 +125,17 @@ def schedule_koma(folder, *, raw_only=False, options=None):
     try:
         scan_task = read_task(folder)
         snapshot = read_imported_snapshot(folder, scan_task)
+        link = require_committed_plan(folder, scan_task, snapshot)
+        if options is None:
+            options = default_koma_preview()
+            if link is not None:
+                options = planned_preview_options(snapshot, threads=options.threads,
+                                                  timeout_s=options.timeout_s)
+            options = validate_cpu_capacity(options)
+        if link is not None:
+            require_planned_options(snapshot, options)
+            resolve_bound_reference(link['plan']['reference'], mri4all_paths.DATA_COMPLETE,
+                                    scan_task.exam.id)
         if (scan_task.pulseq.status != "validated_draft"
                 or any((folder / state).exists() for state in (
                     mri4all_files.PREPARED, mri4all_files.EDITING, mri4all_files.STOP))

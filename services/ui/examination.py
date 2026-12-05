@@ -22,6 +22,7 @@ import common.ipc as ipc
 import common.helper as helper
 
 from common.types import ScanQueueEntry, ScanTask, ResultItem
+from common.localizer_reference import is_imported_localizer
 import services.ui.ui_runtime as ui_runtime
 import services.ui.about as about
 import services.ui.logviewer as logviewer
@@ -2175,6 +2176,7 @@ class ExaminationWindow(QMainWindow):
         self.scroll_queue_end()
 
     def clear_viewers(self):
+        self._clear_imported_localizer_reference()
         self.viewer1.view_data("", "empty", {})
         self.viewer2.view_data("", "empty", {})
         self.viewer3.view_data("", "empty", {})
@@ -2526,6 +2528,27 @@ class ExaminationWindow(QMainWindow):
             result_item,
         )
 
+    def _show_imported_localizer_reference(self, scan_path, scan_task):
+        # Do not replace active legacy planning while the editor owns the views.
+        if ui_runtime.editor_active:
+            self.set_status_message("Localizer complete; open its result after editing the current scan")
+            return False
+        from services.ui.localizer_display import show_imported_reference
+        try:
+            show_imported_reference(self, scan_path, scan_task,
+                completed_root=mri4all_paths.DATA_COMPLETE,
+                exam_id=ui_runtime.exam_information.id)
+        except Exception as exc:
+            log.exception("Unable to load imported Localizer reference")
+            self.set_status_message("Localizer reference rejected: " + str(exc))
+            return False
+        self.set_status_message("Localizer reference loaded (scanner space, simulation only)")
+        return True
+
+    def _clear_imported_localizer_reference(self):
+        from services.ui.localizer_display import clear_imported_reference
+        clear_imported_reference(self)
+
     def load_result_in_viewer(self):
         scan_folder = self.sender().property("source")
         if not scan_folder:
@@ -2543,6 +2566,10 @@ class ExaminationWindow(QMainWindow):
             "viewer2": 2,
             "viewer3": 3,
         }.get(target_viewer)
+
+        if viewer_number is not None and is_imported_localizer(scan_task):
+            self._show_imported_localizer_reference(scan_path, scan_task)
+            return
 
         result_item = None
 
@@ -2572,6 +2599,7 @@ class ExaminationWindow(QMainWindow):
             target_widget = self.viewer3
 
         if target_widget is not None:
+            self._clear_imported_localizer_reference()
             if (
                 scan_task.sequence == "localizer"
                 and result_item.type == "dicom"
@@ -2673,6 +2701,12 @@ class ExaminationWindow(QMainWindow):
         if not scan_task:
             log.warning("Unable load scan task for viewers.")
             return
+        if is_imported_localizer(scan_task):
+            self._show_imported_localizer_reference(scan_path, scan_task)
+            return
+        if (scan_task.sequence == "localizer"
+                or any(item.autoload_viewer in (1, 2, 3) for item in scan_task.results)):
+            self._clear_imported_localizer_reference()
         if scan_task.sequence == "localizer":
             self.planning_scan_path = scan_path
             self.applyPlanningButton.setEnabled(True)
@@ -3052,6 +3086,7 @@ class ExaminationWindow(QMainWindow):
             image_specs.append(
                 (orientation, viewer, image_path)
             )
+        self._clear_imported_localizer_reference()
         self._next_localizer_scene = scene
         self.planning_scan_path = source_path
 
@@ -3160,6 +3195,7 @@ class ExaminationWindow(QMainWindow):
                 str(Path(localizer_path) / item.file_path),
             ))
 
+        self._clear_imported_localizer_reference()
         self._gre_planning_state = gre_state
         self._active_gre_task = gre_task
 

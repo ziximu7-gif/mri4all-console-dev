@@ -220,11 +220,13 @@ def test_pulseq_soft_delay_applies_to_all_planes(compiled):
     with pytest.raises(ImportRejected): loc.materialize_localizer(out/'localizer.seq',target,{})
 
 
-def test_single_plane_library_not_opened_yet(compiled):
+def test_localizer_library_explicit_profile(compiled):
     from sequence_backend.library import SequenceLibrary
     root,_,out,_=compiled
-    with pytest.raises(ImportRejected):
-        SequenceLibrary(root/'library').import_template(out/'localizer.seq')
+    record=SequenceLibrary(root/'library').import_template(out/'localizer.seq')
+    assert record['default_grid']['profile']==loc.PROFILE
+    assert record['default_grid']['group_count']==3
+    assert record['verification']['hardware']=='not_checked'
 
 
 @pytest.mark.parametrize('bad',['slc','lin','rf','adc','declared_te','profile'])

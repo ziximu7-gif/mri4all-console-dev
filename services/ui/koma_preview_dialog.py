@@ -6,7 +6,8 @@ from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QLabel,
 from common.koma_preview import (KomaPreviewOptions, MAX_PREVIEW_TIMEOUT_S,
                                  available_cpu_count, default_koma_preview,
                                  SharedWaterPreviewOptions, ObliqueWaterPreviewOptions, PreviewOptions,
-                                 check_shared_preview_profile, SHARED_HALF_EXTENT_M)
+                                 check_shared_preview_profile, SHARED_HALF_EXTENT_M,
+                                 LocalizerWaterPreviewOptions)
 
 
 class KomaPreviewDialog(QDialog):
@@ -42,7 +43,27 @@ class KomaPreviewDialog(QDialog):
         form.addRow('Signed scanner coordinate', self.offset_mm)
         self.shared_profile_note = ''
         self.oblique_profile_note = ''
-        if snapshot is not None:
+        from sequence_backend.localizer import checked_localizer_validation
+        localizer = (checked_localizer_validation(snapshot['validation'])
+                     if snapshot is not None else None)
+        self._planned_snapshot = (snapshot if snapshot is not None and
+                                  'planning' in snapshot['validation'] else None)
+        if self._planned_snapshot is not None:
+            from common.planned_task import planned_preview_options
+            request = planned_preview_options(snapshot, threads=defaults.threads,
+                                              timeout_s=defaults.timeout_s)
+            self.model.clear()
+            self.model.addItem('Shared 3D water (compiled FOV)', request.sampling)
+            self.model.setEnabled(False)
+            if isinstance(request, SharedWaterPreviewOptions):
+                self.plane.setCurrentIndex(self.plane.findData(request.normal_axis))
+                self._update_offset_range()
+                self.offset_mm.setValue(request.offset_mm)
+        elif localizer is not None:
+            self.model.clear()
+            self.model.addItem('Shared 3D water (three-plane Localizer)', 'localizer_water')
+            self.model.setEnabled(False)
+        elif snapshot is not None:
             try:
                 frame = check_shared_preview_profile(snapshot)
                 axis = 'xyz'[int(abs(frame[:,2]).argmax())]
@@ -96,11 +117,23 @@ class KomaPreviewDialog(QDialog):
         self.offset_mm.setRange(-extent_mm, extent_mm)
 
     def _update_model(self):
+        if self._planned_snapshot is not None:
+            self.plane.setEnabled(False)
+            self.offset_mm.setEnabled(False)
+            record = self._planned_snapshot['validation']['fov_position']
+            xyz = ', '.join(f'{v*1000:+.6g}' for v in record['center_scanner_m'])
+            self.note.setText('CPU-only fixed 3D water model. Compiled centre XYZ: ('+xyz+
+                ') mm. Exact plane and position come from execution.seq, not the display controls. '
+                'No scanner hardware.')
+            return
         shared = self.model.currentData() == 'shared_water'
         self.plane.setEnabled(shared)
         self.offset_mm.setEnabled(shared)
         self._update_offset_range()
-        if self.model.currentData() == 'oblique_water':
+        if self.model.currentData() == 'localizer_water':
+            self.note.setText('CPU-only fixed 3D water model. One continuous execution; '
+                'Axial, Coronal, Sagittal. No plane or position override. No scanner hardware.')
+        elif self.model.currentData() == 'oblique_water':
             self.note.setText('CPU-only fixed 3D water model. ' + self.oblique_profile_note +
                 'Execute the verified compiled FOV. Plane and position are read-only; '
                 'no changes to RF, ADC, gradients or phantom. No scanner hardware.')
@@ -116,6 +149,11 @@ class KomaPreviewDialog(QDialog):
 
     def options(self) -> PreviewOptions:
         resources = dict(threads=self.threads.value(), timeout_s=self.timeout_s.value())
+        if self._planned_snapshot is not None:
+            from common.planned_task import planned_preview_options
+            return planned_preview_options(self._planned_snapshot, **resources)
+        if self.model.currentData() == 'localizer_water':
+            return LocalizerWaterPreviewOptions(**resources)
         if self.model.currentData() == 'oblique_water':
             return ObliqueWaterPreviewOptions(**resources)
         if self.model.currentData() == 'shared_water':

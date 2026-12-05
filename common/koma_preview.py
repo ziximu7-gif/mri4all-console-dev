@@ -64,14 +64,26 @@ class ObliqueWaterPreviewOptions(BaseModel):
                            le=MAX_PREVIEW_TIMEOUT_S)
 
 
-PreviewOptions = KomaPreviewOptions | SharedWaterPreviewOptions | ObliqueWaterPreviewOptions
+class LocalizerWaterPreviewOptions(BaseModel):
+    """One fixed scanner-space phantom and one continuous three-plane execution."""
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+    sampling: Literal['localizer_water'] = 'localizer_water'
+    threads: int = Field(ge=1, le=MAX_PREVIEW_THREADS)
+    timeout_s: int = Field(default=DEFAULT_PREVIEW_TIMEOUT_S, ge=1,
+                           le=MAX_PREVIEW_TIMEOUT_S)
+
+
+PreviewOptions = (KomaPreviewOptions | SharedWaterPreviewOptions |
+                  ObliqueWaterPreviewOptions | LocalizerWaterPreviewOptions)
 
 
 def parse_preview_options(options) -> PreviewOptions:
-    if isinstance(options, (KomaPreviewOptions, SharedWaterPreviewOptions, ObliqueWaterPreviewOptions)):
+    if isinstance(options, (KomaPreviewOptions, SharedWaterPreviewOptions, ObliqueWaterPreviewOptions, LocalizerWaterPreviewOptions)):
         options = options.model_dump()
     sampling = options.get('sampling') if isinstance(options, Mapping) else None
-    if sampling == 'oblique_water':
+    if sampling == 'localizer_water':
+        model = LocalizerWaterPreviewOptions
+    elif sampling == 'oblique_water':
         model = ObliqueWaterPreviewOptions
     elif sampling == 'shared_water':
         model = SharedWaterPreviewOptions
@@ -83,6 +95,8 @@ def parse_preview_options(options) -> PreviewOptions:
 def preview_acquire_kwargs(options) -> dict:
     """Translate the persisted request into the already verified 4.2c API."""
     options = parse_preview_options(options)
+    require(not isinstance(options, LocalizerWaterPreviewOptions),
+            'Localizer must use the grouped acquisition entry point')
     if isinstance(options, ObliqueWaterPreviewOptions):
         return dict(threads=options.threads, timeout_s=options.timeout_s,
                     sampling='lattice', oblique_preview=True)
@@ -250,6 +264,16 @@ def check_preview_request(snapshot, execution_path, options):
     verification of the execution and checks the actual simulated trajectory.
     """
     options = parse_preview_options(options)
+    from sequence_backend.localizer import checked_localizer_validation, audit_localizer_execution
+    audit = checked_localizer_validation(snapshot['validation'])
+    is_localizer = isinstance(options, LocalizerWaterPreviewOptions)
+    require((audit is not None) == is_localizer,
+            'Localizer execution requires its explicit grouped preview mode')
+    if is_localizer:
+        require(audit['execution_sha256'] == snapshot['execution_sha256']
+                and audit_localizer_execution(execution_path) == audit,
+                'Stored Localizer audit differs from execution')
+        return audit
     from sequence_backend.fov_position import OBLIQUE_STATUS, compiled_oblique_prescription
     positioned = snapshot['validation'].get('fov_position') or {}
     oblique = isinstance(options, ObliqueWaterPreviewOptions)
@@ -307,6 +331,21 @@ def check_queued_preview_report(options, report, execution_sha256):
               or 'slice_geometry' in model)
     if options is not None:
         options = parse_preview_options(options)
+    from sequence_backend.localizer import PROFILE as LOCALIZER_PROFILE
+    localizer = isinstance(options, LocalizerWaterPreviewOptions)
+    require((report.get('profile') == LOCALIZER_PROFILE or 'localizer_audit' in report) == localizer,
+            'Localizer result requires its persisted grouped preview request')
+    if localizer:
+        require(report.get('profile') == LOCALIZER_PROFILE
+                and report.get('status') == 'acquired_localizer_offline'
+                and report.get('execution_sha256') == execution_sha256
+                and report.get('localizer_audit', {}).get('execution_sha256') == execution_sha256
+                and model.get('phantom') == SHARED_PHANTOM_NAME
+                and model.get('magnetization_history') == 'one_continuous_execution'
+                and runtime == dict(sampling=SHARED_SAMPLING, threads=options.threads,
+                                    timeout_s=options.timeout_s),
+                'Localizer report disagrees with queued request')
+        return
     if options is None or isinstance(options, KomaPreviewOptions):
         require(not shared, 'Shared acquisition requires a persisted shared preview request')
         return

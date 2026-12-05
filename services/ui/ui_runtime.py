@@ -309,9 +309,14 @@ def duplicate_sequence_dir(template_path: str) -> bool:
         return False
     if template_scan_data.sequence == mri4all_defs.IMPORTED_PULSEQ:
         try:
-            task.read_imported_snapshot(template_path, template_scan_data)
-            return create_new_imported_scan(
-                Path(template_path) / mri4all_taskdata.SEQ, template_scan_data.protocol_name)
+            snapshot = task.read_imported_snapshot(template_path, template_scan_data)
+            from common.planned_task import require_committed_plan
+            from sequence_backend.planned_snapshot import SOURCE_DIRECTORY
+            link = require_committed_plan(template_path, template_scan_data, snapshot)
+            seqdir = Path(template_path) / mri4all_taskdata.SEQ
+            if link is not None:
+                seqdir /= SOURCE_DIRECTORY
+            return create_new_imported_scan(seqdir, template_scan_data.protocol_name)
         except Exception:
             log.exception("Unable to duplicate imported Pulseq draft")
             return False

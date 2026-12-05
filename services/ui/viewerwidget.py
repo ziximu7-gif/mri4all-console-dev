@@ -36,6 +36,9 @@ from common.geometry import (
 
 log = logger.get_logger()
 
+# Display-only policy. Preserve existing Shim state and acquisition code.
+SHOW_SHIM_BOX = False
+
 
 class MplCanvas(FigureCanvasQTAgg):
     def __init__(self, parent=None, width=5, height=4, dpi=100):
@@ -211,6 +214,41 @@ class ViewerWidget(QWidget):
             self.set_empty_viewer()
             self.viewer_mode = "empty"
             return False
+
+    def load_imported_localizer_plane(self, plane, reference_fov_m, scan_task):
+        """Display an already verified native image on the planning ImageView.
+
+        Image geometry describes pixel edges; the actual reconstructed array
+        stays in its original (phase, read) order. This acquired reference is
+        read-only: do not create FOV or Shim ROIs until planning is attached.
+        """
+        self.clear_planning_context()
+        self.clear_reconstruction_overlay_context()
+        self.clear_view()
+        geometry = plane.geometry
+        pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
+        self.widget = pg.ImageView()
+        self.widget.getView().invertY(False)
+        self.widget.setImage(plane.image.copy())
+        self.widget.getView().setAspectLocked(
+            True, ratio=(geometry.width_m / geometry.columns)
+            / (geometry.height_m / geometry.rows))
+        self.widget.ui.roiBtn.hide()
+        self.widget.ui.menuBtn.hide()
+        self.widget.autoRange()
+        label = StaticTextItem(text=plane.name + " | scanner-space reference",
+                               color="#999999", anchor=(0, 0))
+        label.setPos(0, geometry.rows)
+        self.widget.getView().addItem(label, ignoreBounds=True)
+        self.widget.setToolTip(plane.name + " (simulation, not patient geometry)")
+        self.layout().addWidget(self.widget)
+        self.viewer_mode = "image"
+        self.viewed_scan_task = scan_task
+        self.planning_orientation = plane.name
+        self.planning_image_plane = geometry
+        self.planning_reference_fov_m = reference_fov_m
+        self.planning_image_array = plane.image.copy()
+        return True
 
     def load_image_array(self, file_path):
         """View a numerical simulation preview without DICOM or pickle."""
@@ -1975,6 +2013,8 @@ class ViewerWidget(QWidget):
         self.widget.getView().addItem(
             self.shim_label
         )
+        self.shim_roi.setVisible(SHOW_SHIM_BOX)
+        self.shim_label.setVisible(SHOW_SHIM_BOX)
         # -------------------------------------------------
         # Connect interaction signals
         # -------------------------------------------------
@@ -2718,11 +2758,12 @@ class ViewerWidget(QWidget):
                         )
                     )
 
-                    self._draw_box_projection(
-                        shim_pixel_corners,
-                        color="c",
-                        width=2,
-                    )
+                    if SHOW_SHIM_BOX:
+                        self._draw_box_projection(
+                            shim_pixel_corners,
+                            color="c",
+                            width=2,
+                        )
 
                 except Exception:
                     log.exception(

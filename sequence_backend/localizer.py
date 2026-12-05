@@ -2,7 +2,7 @@
 
 Strict initial scope: sequential SLC=0,1,2 full Cartesian low-flip GRE,
 common logical matrix/FOV/TE/TR, centred orthogonal scanner planes. The
-profile is not a scanner authorization and does not change task admission.
+profile is not a scanner authorization; grouped CPU admission re-audits it.
 """
 from __future__ import annotations
 
@@ -273,6 +273,41 @@ def audit_localizer_execution(source):
             total_adc_samples=len(events.sample_times_s),
             reference_fov_mm=[float(metadata['recon_fov_m'][0])*1000]*3,
             simulation='not_checked', reconstruction='not_checked', hardware='not_checked'))
+
+
+def localizer_grid_report(audit):
+    """Summary of three independently verified grids, not a single fitted plane."""
+    require(audit['schema_version']==1 and audit['profile']==PROFILE
+            and audit['status']=='passed_localizer_offline' and audit['hardware']=='not_checked'
+            and audit['simulation']==audit['reconstruction']=='not_checked'
+            and len(audit['groups'])==3, 'Invalid Localizer audit')
+    nx,ny,nz=audit['metadata']['encoded_matrix']
+    require(nz==1 and audit['total_readouts']==3*ny and audit['total_adc_samples']==3*nx*ny,
+            'Invalid Localizer group dimensions')
+    for i,row in enumerate(audit['groups']):
+        require(row['slc']==i and row['name']==PLANES[i]
+                and row['first_readout']==i*ny and row['readout_count']==ny
+                and row['first_sample']==i*nx*ny and row['sample_count']==nx*ny
+                and row['grid']['status']=='passed_grid_only', 'Invalid Localizer group coverage')
+    return dict(profile=PROFILE,status='passed_grid_only',source_sha256=audit['execution_sha256'],
+                group_count=3,total_readouts=audit['total_readouts'],planes=list(PLANES))
+
+
+def checked_localizer_validation(validation):
+    """Verify report linkage, not physical contents. Re-audit the exact file before use."""
+    grid=validation['grid']
+    audit=validation.get('localizer_audit')
+    grouped=grid.get('profile')==PROFILE
+    require(grouped == (audit is not None), 'Missing or unexpected Localizer audit')
+    if not grouped:
+        return None
+    require(validation.get('fov_position') is None and grid==localizer_grid_report(audit)
+            and validation['execution_sha256']==audit['execution_sha256']
+            and validation['metadata']==audit['metadata']
+            and abs(validation['duration_s']-audit['duration_s'])<=1e-9
+            and all(abs(validation['physical_timing_s'][key]-audit['physical_timing_s'][key])<=1e-9
+                    for key in ('TE','TR')), 'Localizer validation linkage mismatch')
+    return audit
 
 
 def _write_report(path, report):

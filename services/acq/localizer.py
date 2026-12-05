@@ -1,6 +1,6 @@
 """One fixed three-plane Pulseq execution, one Koma run, one ISMRMRD dataset.
 
-Offline CPU diagnostic only. No queue admission, image-dependent sequence
+CPU diagnostic, offline or explicitly queued. No image-dependent sequence
 mutation, additional phase correction, hardware or patient geometry.
 """
 from __future__ import annotations
@@ -105,7 +105,8 @@ def _read_worker(output, audit, reference, info):
     return groups, bounds, phantom, errors
 
 
-def acquire_localizer(execution, output, *, threads=2, timeout_s=900, stop_path=None):
+def acquire_localizer(execution, output, *, threads=2, timeout_s=900, stop_path=None,
+                      expected_audit=None, diagnostics_directory=None):
     """Publish one complete, self-contained offline acquisition directory."""
     from services.acq.pulseq_backend import run_koma, load_execution, preserve_worker_log, validate_worker_options
     from services.acq.mrd import write_grouped_mrd
@@ -121,6 +122,8 @@ def acquire_localizer(execution, output, *, threads=2, timeout_s=900, stop_path=
         seq = stage/'execution.seq'; seq.write_bytes(data)
         audit = audit_localizer_execution(seq)
         require(audit['execution_sha256'] == sha, 'Localizer execution hash mismatch')
+        require(expected_audit is None or audit == expected_audit,
+                'Stored Localizer audit differs from execution')
         reference = load_execution(seq,{'execution_sha256':sha})
         raw = stage/'rawdata'; raw.mkdir()
         try:
@@ -146,7 +149,8 @@ def acquire_localizer(execution, output, *, threads=2, timeout_s=900, stop_path=
             stage.rename(output)
         except Exception as exc:
             try:
-                saved = preserve_worker_log(raw,output.parent)
+                saved = preserve_worker_log(raw,output.parent if diagnostics_directory is None
+                                            else Path(diagnostics_directory))
                 if saved is not None: exc.add_note(f'Koma worker log: {saved}')
             except OSError as log_exc:
                 exc.add_note(f'Could not retain Koma worker log: {log_exc}')
@@ -154,14 +158,49 @@ def acquire_localizer(execution, output, *, threads=2, timeout_s=900, stop_path=
     return report
 
 
-def verify_localizer_acquisition(folder):
+def acquire_queued_localizer(folder, snapshot, options, *, stop_path=None):
+    """Reuse the verified offline worker and atomically publish into task rawdata/."""
+    from common.constants import mri4all_taskdata
+    from common.koma_preview import LocalizerWaterPreviewOptions, validate_cpu_capacity, check_queued_preview_report
+    from sequence_backend.localizer import checked_localizer_validation
+    from sequence_backend.snapshot import read_snapshot
+    folder=Path(folder)
+    seq=folder/mri4all_taskdata.SEQ
+    raw=folder/mri4all_taskdata.RAWDATA
+    options=validate_cpu_capacity(options)
+    require(isinstance(options,LocalizerWaterPreviewOptions), 'Expected grouped Localizer preview request')
+    audit=checked_localizer_validation(snapshot['validation'])
+    require(audit is not None and read_snapshot(seq)==snapshot, 'Localizer task snapshot mismatch')
+    require(raw.is_dir() and not raw.is_symlink() and not any(raw.iterdir()), 'Raw data directory must be empty')
+    require(stop_path is None or not Path(stop_path).exists(), 'Localizer cancelled')
+    # A same-filesystem staging directory is removed on any error. Preserve
+    # diagnostics outside rawdata, as in the original single-plane queue.
+    with tempfile.TemporaryDirectory(prefix='.localizer-task-',dir=folder) as tmp:
+        run=Path(tmp)/'run'
+        report=acquire_localizer(seq/'execution.seq',run,threads=options.threads,
+                    timeout_s=options.timeout_s,stop_path=stop_path,expected_audit=audit,
+                    diagnostics_directory=folder)
+        check_queued_preview_report(options,report,snapshot['execution_sha256'])
+        require(report['localizer_audit']==audit and read_snapshot(seq)==snapshot,
+                'Localizer snapshot changed during acquisition')
+        require(stop_path is None or not Path(stop_path).exists(), 'Localizer cancelled')
+        require(raw.is_dir() and not raw.is_symlink() and not any(raw.iterdir()), 'Raw directory changed')
+        # POSIX rename replaces an existing empty directory atomically. Do
+        # not unlink rawdata or copy individual files into a visible task.
+        (run/'rawdata').rename(raw)
+    return report
+
+
+def verify_localizer_acquisition(folder, *, execution_path=None, expected_audit=None):
     """Re-audit the immutable execution and all raw provenance before recon."""
     from services.acq.pulseq_backend import load_execution
     folder=Path(folder)
     raw=folder/'rawdata'
     report=json.loads(checked_file(raw/'acquisition.json').read_text(encoding='utf-8'))
-    execution=checked_file(folder/'execution.seq')
+    execution=checked_file(folder/'execution.seq' if execution_path is None else execution_path)
     audit=audit_localizer_execution(execution)
+    require(expected_audit is None or audit == expected_audit,
+            'Stored Localizer audit differs from execution')
     sha=audit['execution_sha256']
     require(report['schema_version']==1 and report['profile']==PROFILE
             and report['status']=='acquired_localizer_offline' and report['backend']=='koma'

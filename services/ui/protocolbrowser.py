@@ -129,6 +129,10 @@ class ProtocolBrowser(QDialog):
                              f"({param['min_s']*1000:g} ms to {upper})")
             lines += ['', 'Default timing, metadata and Cartesian grid checks passed.']
         grid = preset['validation']['grid'] if preset is not None else record['default_grid']
+        from sequence_backend.localizer import PROFILE as LOCALIZER_PROFILE
+        if grid.get('profile') == LOCALIZER_PROFILE:
+            lines += ['', 'Role: Localizer (verified three-plane profile)',
+                      'One execution; Axial / Coronal / Sagittal; independent SLC groups.']
         if grid.get('profile') == 'oriented_single_plane_cartesian_grid_v1':
             lines += ['', 'Physical ADC encoding frame (scanner XYZ, columns read/phase/normal):']
             lines += ['  ' + ' '.join(f'{v:+.6f}' for v in row) for row in grid['logical_to_scanner']]

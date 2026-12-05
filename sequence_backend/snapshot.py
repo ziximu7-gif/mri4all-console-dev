@@ -19,7 +19,7 @@ def require(condition, message):
         raise ImportRejected(message)
 
 
-def read_snapshot(directory):
+def read_snapshot(directory, *, _allow_planned=True):
     """Verify stored byte identities and report linkage, not scanner safety."""
     directory = Path(directory)
     require(directory.is_dir() and not directory.is_symlink(), 'Missing scan snapshot')
@@ -48,12 +48,24 @@ def read_snapshot(directory):
         require(validation['physical_timing_s'] == materialization['physical_timing_s']
                 and validation['duration_s'] == materialization['duration_s'],
                 'Inconsistent snapshot timing')
+        from .localizer import checked_localizer_validation
+        checked_localizer_validation(validation)
+        result = {'template_id': tid, 'protocol_id': protocol['id'], 'execution_sha256': eid,
+                  'name': protocol['name'], 'parameters_s': protocol['parameters_s'],
+                  'validation': validation}
+        planned = 'planning' in validation
+        reserved = [directory / name for name in ('planning_source', 'planning_derivation.json')]
+        present = [path.exists() or path.is_symlink() for path in reserved]
+        require((planned and all(present)) or (not planned and not any(present)),
+                'Missing or unexpected planned snapshot archive')
+        if planned:
+            require(_allow_planned, 'Nested planning source not allowed')
+            from .planned_snapshot import validate_linkage
+            validate_linkage(directory, result, materialization)
         json.dumps([protocol, validation, materialization], allow_nan=False)
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OSError) as exc:
         raise ImportRejected(f'Invalid scan snapshot: {exc}') from exc
-    return {'template_id': tid, 'protocol_id': protocol['id'], 'execution_sha256': eid,
-            'name': protocol['name'], 'parameters_s': protocol['parameters_s'],
-            'validation': validation}
+    return result
 
 
 def prepare_snapshot(library, template_id, protocol_id, destination):
@@ -81,9 +93,16 @@ def copy_snapshot(source, destination):
     """Copy only the known inputs to a newly created, empty task seq directory."""
     source, destination = Path(source), Path(destination)
     before = read_snapshot(source)
-    require(destination.is_dir() and not any(destination.iterdir()), 'Task seq directory must be empty')
+    require(destination.is_dir() and not destination.is_symlink() and not any(destination.iterdir()),
+            'Task seq directory must be empty')
     for name in FILES:
         shutil.copyfile(source / name, destination / name)
+    if 'planning' in before['validation']:
+        from .planned_snapshot import SOURCE_DIRECTORY, DERIVATION_FILE
+        (destination / SOURCE_DIRECTORY).mkdir()
+        for name in FILES:
+            shutil.copyfile(source / SOURCE_DIRECTORY / name, destination / SOURCE_DIRECTORY / name)
+        shutil.copyfile(source / DERIVATION_FILE, destination / DERIVATION_FILE)
     after = read_snapshot(destination)
-    require(after == before, 'Snapshot changed during copy')
+    require(after == before and read_snapshot(source) == before, 'Snapshot changed during copy')
     return after
