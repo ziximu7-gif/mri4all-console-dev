@@ -80,8 +80,15 @@ def validate_execution(path: Path, materialization: dict, template_id: str) -> d
     # The first profile does not handle parallel imaging calibration readouts.
     ima = recon['acquisition_summary']['label_ranges'].get('IMA', [0, 0])
     _require(ima == [0, 0], 'Parallel calibration/imaging labels not supported')
-    return jsonable({'metadata': recon['normalized'], 'grid': grid,
-                     'name': info['definitions_as_parsed'].get('Name')})
+    result = {'metadata': recon['normalized'], 'grid': grid,
+              'name': info['definitions_as_parsed'].get('Name')}
+    if 'MRI4ALLFOVCenterScannerM' in info['definitions_as_parsed']:
+        from sequence_backend.fov_position import audit_fov_execution
+        snapshot = dict(execution_sha256=digest, validation=dict(result, duration_s=materialization['duration_s']))
+        positioned = audit_fov_execution(path, snapshot)
+        _require(positioned is not None, 'FOV centre definition lost')
+        result['fov_position'] = positioned
+    return jsonable(result)
 
 
 def _parameter_values(template, overrides):
@@ -232,6 +239,8 @@ class SequenceLibrary:
                                  'simulation': 'not_checked', 'reconstruction': 'not_checked',
                                  'hardware': 'not_checked'},
             }
+            if 'fov_position' in checks:
+                report['fov_position'] = checks['fov_position']
             (candidate / 'validation.json').write_text(
                 json.dumps(report, indent=2, allow_nan=False, ensure_ascii=False) + '\n',
                 encoding='utf-8')

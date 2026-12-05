@@ -1,0 +1,97 @@
+"""Read the final execution's ADC events, in chronological block order.
+
+The trajectory is nominal scanner XYZ in cycles/m. This module does not
+apply ADC phase, grant scan admission, or interpret hardware data.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+
+import numpy as np
+
+from .registry import RASTERS, official_pypulseq, preflight, read_bytes
+from .snapshot import require
+
+
+@dataclass(frozen=True)
+class ADCEventTable:
+    execution_sha256: str
+    block_ids: np.ndarray
+    counts: np.ndarray
+    dwell_s: np.ndarray
+    frequency_hz: np.ndarray
+    phase_rad: np.ndarray
+    labels: dict[str, np.ndarray]
+    sample_times_s: np.ndarray  # flattened chronological ADC sample centres
+    trajectory_cycles_m: np.ndarray  # [total_samples, 3], scanner XYZ
+    rf_block_ids: np.ndarray
+    excitation_times_s: np.ndarray
+    refocusing_times_s: np.ndarray
+    duration_s: float
+
+
+def check_supported_adc_offsets(adc):
+    """Only scalar Hz/radian receiver settings are verified in this profile."""
+    require(float(adc.freq_ppm) == float(adc.phase_ppm) == 0,
+            'ADC ppm offsets not enabled')
+    require(adc.phase_modulation is None or np.size(adc.phase_modulation) == 0,
+            'ADC phase modulation not enabled')
+    require(np.isfinite(adc.freq_offset) and np.isfinite(adc.phase_offset),
+            'Non-finite ADC offsets')
+
+
+def load_adc_events(path, snapshot):
+    """Use the pinned official PyPulseq reader on the exact task execution."""
+    data = read_bytes(path)
+    digest = hashlib.sha256(data).hexdigest()
+    require(digest == snapshot['execution_sha256'], 'Execution hash mismatch')
+    version, rasters = preflight(data)
+    require(version == (1, 5, 0), 'ADC event table requires fixed Pulseq 1.5.0')
+    pp = official_pypulseq()
+    seq = pp.Sequence(pp.Opts(**{RASTERS[k]: v for k, v in rasters.items()},
+                               rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0),
+                      use_block_cache=False)
+    seq.read(str(path), detect_rf_use=False, remove_duplicates=False)
+    k, _, exc, ref, t = seq.calculate_kspace()
+    ids, counts, dwell, freq, phase, rf_ids = [], [], [], [], [], []
+    for i in seq.block_events:
+        b = seq.get_block(i)
+        if b.rf is not None:
+            rf_ids.append(int(i))
+        if b.adc is not None:
+            a = b.adc
+            check_supported_adc_offsets(a)
+            ids.append(int(i))
+            counts.append(int(a.num_samples))
+            dwell.append(float(a.dwell))
+            freq.append(float(a.freq_offset))
+            phase.append(float(a.phase_offset))
+    n = len(ids)
+    require(n > 0 and len(set(ids)) == n and all(c > 0 for c in counts),
+            'Missing or invalid ADC events')
+    dwell, freq, phase = (np.asarray(x, dtype=float) for x in (dwell, freq, phase))
+    require(np.all(np.isfinite(dwell)) and np.all(dwell > 0)
+            and np.all(np.isfinite(freq)) and np.all(np.isfinite(phase)),
+            'Invalid ADC timing or offsets')
+    labels = {}
+    for name, values in seq.evaluate_labels(evolution='adc').items():
+        a = np.asarray(values)
+        require(a.shape == (n,) and a.dtype.kind in 'iuf'
+                and np.all(np.isfinite(a)) and np.all(a == np.floor(a)),
+                f'Invalid ADC label {name}')
+        labels[name] = a.astype(np.int64)
+    require('LIN' in labels, 'Missing LIN label in execution')
+    k, t = np.asarray(k, dtype=float).T, np.asarray(t, dtype=float)
+    require(k.shape == (sum(counts), 3) and t.shape == (sum(counts),)
+            and np.all(np.isfinite(k)) and np.all(np.isfinite(t))
+            and np.all(np.diff(t) > 0), 'Invalid ADC trajectory or sample times')
+    duration = float(sum(seq.block_durations.values()))
+    require(np.isfinite(duration) and duration > 0 and t[0] >= 0
+            and t[-1] <= duration + 1e-9, 'Invalid ADC duration')
+    require(hashlib.sha256(read_bytes(path)).hexdigest() == digest,
+            'Execution changed during ADC event parsing')
+    return ADCEventTable(digest, np.asarray(ids, dtype=np.int64),
+                         np.asarray(counts, dtype=np.int64), dwell, freq, phase,
+                         labels, t, k, np.asarray(rf_ids, dtype=np.int64),
+                         np.asarray(exc, dtype=float), np.asarray(ref, dtype=float), duration)

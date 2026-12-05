@@ -1147,7 +1147,7 @@ class ExaminationWindow(QMainWindow):
                 )
                 if scan_entry.state == mri4all_states.CREATED:
                     from services.ui.koma_preview_dialog import KomaPreviewDialog
-                    dialog = KomaPreviewDialog(text, self)
+                    dialog = KomaPreviewDialog(text, self, snapshot=snapshot)
                     if dialog.exec_() == QDialog.Accepted:
                         task.schedule_koma(scan_path, options=dialog.options())
                         self.sync_queue_widget(False)
@@ -1158,6 +1158,10 @@ class ExaminationWindow(QMainWindow):
                         text += (f"\nPhantom sampling: {options.sampling}"
                                  f"\nJulia threads: {options.threads}"
                                  f"\nWorker timeout: {options.timeout_s} s\n")
+                        from common.koma_preview import SharedWaterPreviewOptions
+                        if isinstance(options, SharedWaterPreviewOptions):
+                            text += (f"Requested scanner plane: {options.normal_axis.upper()} = "
+                                     f"{options.offset_mm:g} mm\n")
                     if scan_task.pulseq.status == "acquired_raw_only":
                         text += ("\nRaw acquisition complete; reconstruction not run.\nMRD: "
                                  + str(Path(scan_path) / mri4all_taskdata.RAWDATA / 'acquisition.mrd'))

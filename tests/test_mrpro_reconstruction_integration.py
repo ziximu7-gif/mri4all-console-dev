@@ -11,6 +11,7 @@ import pytest
 from services.acq.mrd import write_mrd
 from services.recon.pulseq_reconstruction import reconstruct_mrd, digest
 from test_mrpro_reconstruction import reference
+from test_acquisition_data import fixture_acquisition
 
 
 @pytest.mark.parametrize('oversampling',[1,2])
@@ -34,9 +35,10 @@ def test_complex_image_and_readout_oversampling(tmp_path,oversampling):
     phase=logical_grid[:,0,None]*px.ravel()[None,:]/nx+logical_grid[:,1,None]*py.ravel()[None,:]/ny
     signal=np.exp(-2j*np.pi*phase) @ truth.ravel()/np.sqrt(nx*ny)
     samples=np.column_stack((np.arange(nx*ny)*15.625e-6,k,signal.real,signal.imag))
-    adc=np.column_stack((np.arange(ny),np.full(ny,nx),np.full(ny,15.625e-6),np.zeros(ny),np.zeros(ny),lin))
+    adc=np.column_stack((np.arange(1,ny+1),np.full(ny,nx),np.full(ny,15.625e-6),np.zeros(ny),np.zeros(ny),lin))
     mrd=tmp_path/'acquisition.mrd'
-    report['mrd']=write_mrd(mrd,snap,directions,samples,lin,adc)
+    acquisition = fixture_acquisition(snap,directions,samples,lin,adc)
+    report['mrd']=write_mrd(mrd,snap,acquisition)
     actual,info=reconstruct_mrd(mrd,snap,report)
     error=np.linalg.norm(actual-truth)/np.linalg.norm(truth)
     assert error < 2e-4, error

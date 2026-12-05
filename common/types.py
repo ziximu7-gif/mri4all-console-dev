@@ -1,7 +1,7 @@
 from typing import List, Union, Optional
 from typing_extensions import Literal
 from pydantic import BaseModel
-from common.koma_preview import KomaPreviewOptions
+from common.koma_preview import PreviewOptions
 import matplotlib.pyplot as plt
 import pydicom.uid
 
@@ -141,7 +141,7 @@ class PulseqTaskInfo(BaseModel):
     execution_sha256: str
     status: Literal["validated_draft", "acquired_raw_only", "acquired_pending_recon", "reconstructed"] = "validated_draft"
     acquisition_mode: Optional[Literal["koma_raw_only", "koma_mrpro"]] = None
-    koma_preview: Optional[KomaPreviewOptions] = None
+    koma_preview: Optional[PreviewOptions] = None
 
 
 class ScanTask(BaseModel):

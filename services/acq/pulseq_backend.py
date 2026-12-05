@@ -18,13 +18,19 @@ import time
 import numpy as np
 
 from sequence_backend.library import validate_execution
-from sequence_backend.registry import ImportRejected, RASTERS, official_pypulseq, preflight, read_bytes
+from common.acquisition_data import (AcquisitionData, AcquisitionSystem, PHASE_CONVENTION,
+                                     validate_event_alignment)
+from common.koma_preview import (check_koma_preview_profile as check_profile,
+                                 MAX_THROUGH_PLANE_PHASE_SPAN_RAD,
+                                 SHARED_PHANTOM_NAME, SHARED_SAMPLING, SHARED_GEOMETRY_SCOPE,
+                                 check_shared_preview_profile, check_shared_slice,
+                                 summarize_shared_phantom, shared_normal_phase_bounds)
+from sequence_backend.slice_geometry import audit_slice_file
+from sequence_backend.adc_events import load_adc_events
+from sequence_backend.registry import ImportRejected
 from sequence_backend.snapshot import read_snapshot
-from sequence_backend.trajectory import PROFILE
 
 ROOT = Path(__file__).resolve().parents[2]
-MAX_MATRIX = 256
-MAX_DURATION_S = 60.0
 TIME_ATOL_S = 1e-9
 K_ATOL_CYCLES_M = 1e-4
 KOMA_PHANTOM_MODEL = 'brain_phantom3D central slab ss=4,4,1 z_subspins=2'
@@ -34,11 +40,10 @@ KOMA_STRATIFIED_PHANTOM_MODEL = KOMA_PHANTOM_MODEL + f' stratified seed={STRATIF
 
 
 def phantom_model_name(sampling):
+    if sampling == SHARED_SAMPLING:
+        return SHARED_PHANTOM_NAME
     require(sampling in ('lattice', 'stratified'), 'Unknown phantom sampling mode')
     return KOMA_PHANTOM_MODEL if sampling == 'lattice' else KOMA_STRATIFIED_PHANTOM_MODEL
-# Provisional pointwise phase-error bound for the single-slice 2D projection
-# model (not a bound on relative image or signal error near cancellation).
-MAX_THROUGH_PLANE_PHASE_SPAN_RAD = .01
 
 
 def require(condition, message):
@@ -46,55 +51,62 @@ def require(condition, message):
         raise ImportRejected(message)
 
 
-def check_profile(snapshot):
-    """Admission for this CPU preview implementation, not hardware safety."""
-    v = snapshot['validation']
-    m, grid = v['metadata'], v['grid']
-    # Oriented grid validation is not slice-selection or phantom admission.
-    require(grid.get('profile', PROFILE) == PROFILE,
-            'Oriented sequences are editable offline only; Koma preview still requires the aligned central slab')
-    nx, ny, nz = m['encoded_matrix']
-    require(nz == 1 and m['recon_matrix'][2] == 1 and nx >= 2 and ny >= 2,
-            'Koma CPU preview currently supports one 2D slice/slab with at least two readouts')
-    require(nx <= MAX_MATRIX and ny <= MAX_MATRIX and 0 < v['duration_s'] <= MAX_DURATION_S,
-            'Koma CPU preview limit: encoded matrix <= 256 x 256, duration <= 60 s')
-    require(grid['positive_x_readouts'] == ny and grid['negative_x_readouts'] == 0
-            and grid['rev_disagreements_if_logical_read_is_positive_x'] == 0
-            and grid['lin_to_scanner_y_sign'] in (-1, 1),
-            'Koma preview requires aligned +X readouts and a consistent signed Y grid')
-    # Synthetic right-handed scanner axes; no inferred patient position.
-    sign = grid['lin_to_scanner_y_sign']
-    return np.diag([1., float(sign), float(sign)])
-
-
 def load_execution(path, snapshot):
-    data = read_bytes(path)
-    require(hashlib.sha256(data).hexdigest() == snapshot['execution_sha256'], 'Execution hash mismatch')
-    version, rasters = preflight(data)
-    require(version == (1, 5, 0), 'Koma preview requires a fixed Pulseq 1.5.0 execution')
-    pp = official_pypulseq()
-    seq = pp.Sequence(pp.Opts(**{RASTERS[k]: v for k, v in rasters.items()},
-                               rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0),
-                      use_block_cache=False)
-    seq.read(str(path), detect_rf_use=False, remove_duplicates=False)
-    k, _, exc, ref, t = seq.calculate_kspace()
-    rows = []
-    rf_ids = []
-    for i in seq.block_events:
-        b = seq.get_block(i)
-        if b.rf is not None:
-            rf_ids.append(int(i))
-        if b.adc is not None:
-            a = b.adc
-            require(a.freq_offset == 0, "Nonzero ADC frequency offsets are not enabled for Koma preview")
-            rows.append([int(i), a.num_samples, a.dwell, a.freq_offset, a.phase_offset])
-    labels = seq.evaluate_labels(evolution='adc')
-    rows = np.column_stack((rows, labels['LIN']))
-    require(len(ref) == 0 and len(rf_ids) == len(exc) == len(rows), 'Unexpected RF/ADC layout')
-    return dict(k=np.asarray(k, dtype=float).T, t=np.asarray(t, dtype=float),
-                adc=np.asarray(rows, dtype=float), rf=np.column_stack((rf_ids, exc)),
-                lin=np.asarray(labels['LIN'], dtype=int),
-                duration_s=float(sum(seq.block_durations.values())))
+    """Interpret the nominal ADC events; this does not authorize MRD publication."""
+    events = load_adc_events(path, snapshot)
+    require(len(events.refocusing_times_s) == 0
+            and len(events.rf_block_ids) == len(events.excitation_times_s) == len(events.block_ids),
+            'Unexpected RF/ADC layout')
+    rows = np.column_stack((events.block_ids, events.counts, events.dwell_s,
+                            events.frequency_hz, events.phase_rad, events.labels['LIN']))
+    return dict(k=events.trajectory_cycles_m, t=events.sample_times_s, adc=rows,
+                rf=np.column_stack((events.rf_block_ids, events.excitation_times_s)),
+                lin=events.labels['LIN'], duration_s=events.duration_s, events=events)
+
+
+def require_verified_mrd_reference(events, positioned=None):
+    if positioned is None:
+        require(np.all(events.frequency_hz == 0),
+                'Nonzero ADC frequency offsets require verified in-plane centre before MRD publication')
+    else:
+        require(positioned.get('execution_sha256') == events.execution_sha256
+                and positioned.get('status') == 'passed_orthogonal_rf_adc_fov',
+                'FOV receiver reference execution mismatch')
+
+
+def koma_acquisition_data(snapshot, directions, samples, adc, events, *, position_m=None,
+                          geometry_scope='synthetic scanner frame only; not patient geometry'):
+    """Convert verified Julia TSV data without changing complex phase."""
+    positioned = snapshot['validation'].get('fov_position')
+    require_verified_mrd_reference(events,positioned)
+    if positioned is not None:
+        from sequence_backend.fov_position import FOV_GEOMETRY_SCOPE
+        require(geometry_scope == FOV_GEOMETRY_SCOPE and position_m is not None
+                and np.array_equal(position_m,positioned['center_scanner_m']),
+                'MRD position disagrees with verified FOV centre')
+    n = len(events.block_ids)
+    nx = int(events.counts[0])
+    require(np.all(events.counts == nx), 'Unequal ADC readout lengths')
+    np.testing.assert_array_equal(adc[:, 0], events.block_ids)
+    np.testing.assert_array_equal(adc[:, 5], events.labels['LIN'])
+    data = AcquisitionData(
+        execution_sha256=snapshot['execution_sha256'], backend='koma',
+        signal=(samples[:, 4] + 1j*samples[:, 5]).reshape(n, 1, nx),
+        trajectory=samples[:, 1:4].reshape(n, nx, 3),
+        sample_times_s=samples[:, 0].reshape(n, nx),
+        adc_event_ids=adc[:, 0].astype(np.int64), labels=events.labels,
+        dwell_s=adc[:, 2], logical_to_scanner=directions,
+        position_m=np.zeros(3) if position_m is None else np.asarray(position_m,dtype=float),
+        phase_convention=PHASE_CONVENTION, trajectory_source='koma_simulated',
+        system=AcquisitionSystem('KomaMRI', 'CPU Bloch preview 0.15.0', 1.5,
+            int(round(42.5774688e6 * 1.5)), geometry_scope,
+            'no measured clock; sequence elapsed seconds in adc_samples.tsv',
+            ('KomaMRI Bloch, native ADC phase and worker ADC frequency compensation'
+             if positioned is not None else 'KomaMRI Bloch, native ADC phase compensation; no additional correction')))
+    # compare_interpreters has already checked the actual Koma LIN and block
+    # IDs; all other label states come from the verified final execution.
+    validate_event_alignment(data, events)
+    return data
 
 
 def compare_interpreters(reference, samples, adc, rf, duration_s):
@@ -248,7 +260,7 @@ def run_koma(source, output, expected_hash, *, stop_path=None, timeout_s=900, th
 
 
 def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900, threads=2,
-            sampling='lattice'):
+            sampling='lattice', slice_prescription=None):
     """Publish a self-contained MRD acquisition from the task's exact execution.
 
     raw_directory must be the existing empty task rawdata directory. Failures
@@ -258,25 +270,45 @@ def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900,
     reproducibility; queued preview tasks pass explicit stratified options.
     """
     validate_worker_options(timeout_s, threads)
-    phantom_model_name(sampling)
+    require(sampling in ('lattice','stratified'), 'Use an explicit slice prescription for shared water')
+    shared = slice_prescription is not None
+    require(not shared or sampling == 'lattice', 'Shared water has a fixed lattice; do not request stratification')
+    worker_sampling = SHARED_SAMPLING if shared else sampling
     from .mrd import write_mrd
     snapshot_directory, raw_directory = Path(snapshot_directory).resolve(), Path(raw_directory).resolve()
     snapshot = read_snapshot(snapshot_directory)
-    directions = check_profile(snapshot)
+    directions = check_shared_preview_profile(snapshot) if shared else check_profile(snapshot)
     require(raw_directory.is_dir() and not any(raw_directory.iterdir()), 'Raw data directory must be empty')
     source = snapshot_directory / 'execution.seq'
     materialization = json.loads((snapshot_directory / 'materialization.json').read_text())
     # Revalidate the actual execution, not just stored reports.
     validated = validate_execution(source, materialization, snapshot['template_id'])
     require(validated['metadata'] == snapshot['validation']['metadata']
-            and validated['grid'] == snapshot['validation']['grid'], 'Stored validation differs from current execution')
+            and validated['grid'] == snapshot['validation']['grid']
+            and validated.get('fov_position') == snapshot['validation'].get('fov_position'),
+            'Stored validation differs from current execution')
     reference = load_execution(source, snapshot)
+    positioned = validated.get('fov_position')
+    require(positioned is None or shared, 'Positioned FOV requires explicit shared-water preview')
+    require_verified_mrd_reference(reference['events'],positioned)
+    geometry, position = None, np.zeros(3)
+    geometry_scope = SHARED_GEOMETRY_SCOPE if shared else 'synthetic scanner frame only; not patient geometry'
+    if shared:
+        normal, offset_m = slice_prescription
+        geometry = audit_slice_file(source, normal, offset_m)
+        directions, position = check_shared_slice(snapshot, geometry)
+        if positioned is not None:
+            from sequence_backend.fov_position import FOV_GEOMETRY_SCOPE, checked_fov_center
+            position = checked_fov_center(positioned,snapshot,directions,position)
+            geometry_scope = FOV_GEOMETRY_SCOPE
+        np.testing.assert_array_equal([r['adc_block_id'] for r in geometry['excitations']],
+                                      reference['events'].block_ids)
     with tempfile.TemporaryDirectory(prefix='.koma-acq-', dir=raw_directory.parent) as tmp:
         out = Path(tmp) / 'rawdata'
         out.mkdir()
         try:
             info = run_koma(source, out, snapshot['execution_sha256'], stop_path=stop_path,
-                            timeout_s=timeout_s, threads=threads, sampling=sampling)
+                            timeout_s=timeout_s, threads=threads, sampling=worker_sampling)
         except Exception as exc:
             try:
                 saved_log = preserve_worker_log(out, raw_directory.parent)
@@ -290,10 +322,17 @@ def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900,
         rf = np.loadtxt(out / 'rf_centers.tsv', ndmin=2)
         errors = compare_interpreters(reference, samples, adc, rf, info['duration_s'])
         phantom_path = out / 'phantom_spins.tsv'
-        phantom = summarize_phantom(np.loadtxt(phantom_path, ndmin=2), info['spins'], sampling=sampling)
+        spins = np.loadtxt(phantom_path, ndmin=2)
+        if shared:
+            phantom = summarize_shared_phantom(spins, info['spins'])
+            phase_span, absolute_phase = shared_normal_phase_bounds(samples[:,1:4], directions)
+        else:
+            phantom = summarize_phantom(spins, info['spins'], sampling=sampling)
+            phase_span = through_plane_phase_span(samples[:, 3], phantom['scanner_bounds_m'])
         phantom['file_sha256'] = hashlib.sha256(phantom_path.read_bytes()).hexdigest()
-        phase_span = through_plane_phase_span(samples[:, 3], phantom['scanner_bounds_m'])
-        mrd_report = write_mrd(out / 'acquisition.mrd', snapshot, directions, samples, reference['lin'], adc)
+        acquisition = koma_acquisition_data(snapshot, directions, samples, adc, reference['events'],
+            position_m=position, geometry_scope=geometry_scope)
+        mrd_report = write_mrd(out / 'acquisition.mrd', snapshot, acquisition)
         require(read_snapshot(snapshot_directory) == snapshot, 'Task snapshot changed during acquisition')
         require(stop_path is None or not Path(stop_path).exists(), 'Koma acquisition cancelled')
         report = dict(schema_version=1, backend='koma', execution_sha256=snapshot['execution_sha256'],
@@ -301,9 +340,14 @@ def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900,
                       model={'phantom': info['phantom'], 'B0_T': 1.5, 'coils': 1,
                              'precision': 'f64', 'gradient_step_s': 250e-6, 'rf_step_s': 1e-6,
                              'phantom_sampling': phantom, 'through_plane_phase_span_bound_rad': phase_span},
-                      runtime_request={'sampling': sampling, 'threads': threads, 'timeout_s': timeout_s},
+                      runtime_request={'sampling': worker_sampling, 'threads': threads, 'timeout_s': timeout_s},
                       worker=info, interpreter_comparison=errors, mrd=mrd_report,
                       reconstruction='not_run', hardware='not_checked')
+        if shared:
+            report['model'].update(slice_geometry=geometry,
+                through_plane_absolute_phase_bound_rad=absolute_phase)
+        if positioned is not None:
+            report['model']['fov_position'] = positioned
         (out / 'acquisition.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
         # POSIX rename atomically replaces an empty destination directory.
         require(not any(raw_directory.iterdir()), 'Raw data directory changed during acquisition')

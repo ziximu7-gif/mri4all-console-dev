@@ -11,6 +11,7 @@ from test_sequence_library_integration import gre_template
 from sequence_backend.library import SequenceLibrary
 from sequence_backend.snapshot import prepare_snapshot
 from services.acq.mrd import write_mrd
+from test_acquisition_data import fixture_acquisition
 
 
 def test_mrd_fractional_dwell_and_encoded_fov(tmp_path):
@@ -22,7 +23,8 @@ def test_mrd_fractional_dwell_and_encoded_fov(tmp_path):
     k = np.column_stack((np.tile(x,2),np.repeat([5.,0.],8),np.zeros(16)))
     samples = np.column_stack((np.arange(16)*15.625e-6,k,np.arange(16)+1.,-np.arange(16)))
     adc = np.array([[3,8,15.625e-6,0.,0.,0], [7,8,15.625e-6,0.,0.,1]])
-    report = write_mrd(tmp_path/'acquisition.mrd',s,np.diag([1.,-1.,-1.]),samples,np.array([0,1]),adc)
+    acquisition = fixture_acquisition(s,np.diag([1.,-1.,-1.]),samples,np.array([0,1]),adc)
+    report = write_mrd(tmp_path/'acquisition.mrd',s,acquisition)
     assert report['roundtrip']=='passed' and report['readouts']==2
     assert report['trajectory_float32_max_error_cycles_m'] < 1e-5
     import ismrmrd
@@ -165,3 +167,25 @@ def test_preview_dialog_options(monkeypatch):
     assert dialog.result() == QDialog.Accepted
     assert dialog.options().model_dump() == {'sampling': 'stratified', 'threads': 6, 'timeout_s': 1200}
     dialog.close()
+
+
+def test_execution_adc_event_table(gre_template, tmp_path):
+    from sequence_backend.adc_events import load_adc_events
+    from sequence_backend.registry import ImportRejected
+    library = SequenceLibrary(tmp_path/'event-library')
+    tid = library.import_template(gre_template)['id']
+    preset = library.save_protocol(tid, 'ADC plan', {})
+    folder = tmp_path/'event-snapshot'
+    snapshot = prepare_snapshot(library, tid, preset['id'], folder)
+    plan = load_adc_events(folder/'execution.seq', snapshot)
+    nx, ny, nz = snapshot['validation']['metadata']['encoded_matrix']
+    assert nz == 1 and len(plan.block_ids) == ny
+    assert plan.execution_sha256 == snapshot['execution_sha256']
+    assert np.all(plan.counts == nx)
+    assert sorted(plan.labels['LIN'].tolist()) == list(range(ny))
+    assert np.all(plan.block_ids[1:] > plan.block_ids[:-1])
+    assert plan.trajectory_cycles_m.shape == (nx*ny,3)
+    np.testing.assert_allclose(np.diff(plan.sample_times_s.reshape(ny,nx),axis=1),
+                               np.broadcast_to(plan.dwell_s[:,None],(ny,nx-1)),atol=1e-9,rtol=0)
+    with pytest.raises(ImportRejected, match='Execution hash mismatch'):
+        load_adc_events(folder/'execution.seq', {**snapshot,'execution_sha256':'0'*64})

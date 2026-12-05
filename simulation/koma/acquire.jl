@@ -3,7 +3,7 @@ using KomaMRI
 using DelimitedFiles
 using SHA
 
-length(ARGS) in (3, 4) || error("Usage: acquire.jl execution.seq output_directory expected_sha256 [lattice|stratified]")
+length(ARGS) in (3, 4) || error("Usage: acquire.jl execution.seq output_directory expected_sha256 [lattice|stratified|shared_water]")
 VERSION == v"1.13.4" || error("Expected Julia 1.13.4")
 pkgversion(KomaMRI) == v"0.15.0" || error("Expected KomaMRI 0.15.0")
 source, output, expected_hash = ARGS[1:3]
@@ -26,13 +26,20 @@ rf_rows = reduce(vcat, [reshape(Float64[b, starts[b] + seq.RF[1, b].delay + seq.
     for b in active_rf])
 # Share the exact same physics model with benchmark.jl.
 include(joinpath(@__DIR__, "preview_model.jl"))
-obj, phantom_name = preview_phantom(sampling)
-@info "Fixed 3D slab" spins=length(obj) z_min=minimum(obj.z) z_max=maximum(obj.z)
+if sampling == "shared_water"
+    include(joinpath(@__DIR__, "shared_phantom.jl"))
+    obj, phantom_name = shared_phantom(), SHARED_PHANTOM_NAME
+else
+    obj, phantom_name = preview_phantom(sampling)
+end
+@info "Fixed scanner-space phantom" spins=length(obj) z_min=minimum(obj.z) z_max=maximum(obj.z)
 # Keep the actual initial spin distribution for image-quality diagnosis.
 writedlm(joinpath(output, "phantom_spins.tsv"),
     hcat(obj.x, obj.y, obj.z, obj.ρ, obj.T1, obj.T2, obj.T2s, obj.Δw), '\t')
 sys, params = preview_system_and_parameters()
+include(joinpath(@__DIR__, "adc_receiver.jl"))
 signal = vec(simulate(obj, seq, sys; sim_params=params, verbose=true))
+complete_adc_frequency_offset!(signal, seq)
 length(signal) == length(sampling_times) == size(k, 1) || error("ADC sample count mismatch")
 size(k, 2) == 3 || error("Expected scanner XYZ coordinates")
 all(isfinite, signal) && all(isfinite, k) && all(isfinite, sampling_times) || error("Non-finite simulation output")

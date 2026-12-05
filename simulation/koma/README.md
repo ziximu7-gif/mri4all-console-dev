@@ -147,3 +147,23 @@ slice selection or position. Do not rotate or rescale this slab to emulate a
 new scan plane. A shared scanner-space anatomical volume and independently
 verified RF slice-selection geometry are prerequisites for orthogonal and
 oblique Localizer acquisitions. Existing aligned tasks remain unchanged.
+
+
+## Phase 4.1 acquisition data boundary
+
+`sequence_backend.adc_events.load_adc_events` extracts the chronological ADC
+plan from the exact signed execution using official PyPulseq. The Koma worker
+still independently checks times, physical trajectories, RF centres and ADC
+phase/LIN. Its Python adapter converts unchanged native complex samples to
+`common.acquisition_data.AcquisitionData` and checks event IDs, labels and times
+against the plan. No additional phase correction is performed. The existing
+TSV diagnostics are preserved; the MRD report now records ADC block IDs,
+phase convention and trajectory source. The MRD writer obtains its system
+information and channel count from that data object, and an independent offline
+8-channel writer test checks sample/channel ordering. MRpro's aligned 2D
+numerical kernel is source-neutral; the Koma-specific report/header admission
+and existing physical bounds are still enforced before calling it. Historical
+v1 Koma MRD reports without the new provenance fields remain readable.
+
+This increment does NOT authorize hardware, nonaligned/3D acquisitions, or
+multi-channel reconstruction. Existing GUI and Julia worker remain unchanged.

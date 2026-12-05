@@ -15,10 +15,12 @@ import tempfile
 import numpy as np
 
 from sequence_backend.snapshot import read_snapshot, require
-from sequence_backend.trajectory import audit_grid
-from services.acq.pulseq_backend import check_profile, MAX_THROUGH_PLANE_PHASE_SPAN_RAD
-
-CONVENTION = 'logical_xyz_cycles_per_m_times_encoded_fov_m'
+from common.acquisition_data import (TRAJECTORY_CONVENTION as CONVENTION, PHASE_CONVENTION,
+                                     audit_acquisition_grid)
+from common.koma_preview import (check_koma_preview_profile, MAX_THROUGH_PLANE_PHASE_SPAN_RAD,
+                                 SHARED_PHANTOM_NAME, SHARED_SAMPLING, SHARED_GEOMETRY_SCOPE,
+                                 check_shared_slice, shared_normal_phase_bounds)
+from sequence_backend.slice_geometry import audit_slice_file
 
 
 def digest(path):
@@ -33,7 +35,34 @@ def checked_file(path):
 
 
 def check_report(snapshot, report):
-    directions = check_profile(snapshot)
+    """Dispatch source-specific admission. Only Koma is enabled today."""
+    require(report.get('backend') == 'koma', 'Unsupported acquisition backend')
+    return check_koma_report(snapshot, report)
+
+
+def check_koma_report(snapshot, report):
+    shared = report['model']['phantom'] == SHARED_PHANTOM_NAME
+    position = np.zeros(3)
+    positioned = snapshot['validation'].get('fov_position')
+    require(report['model'].get('fov_position') == positioned, 'FOV report and snapshot disagree')
+    require(positioned is None or shared, 'Positioned FOV requires shared-water acquisition')
+    if shared:
+        directions, position = check_shared_slice(snapshot, report['model']['slice_geometry'])
+        if positioned is not None:
+            from sequence_backend.fov_position import checked_fov_center
+            position = checked_fov_center(positioned,snapshot,directions,position)
+        require(report['worker']['phantom'] == SHARED_PHANTOM_NAME
+                and report['worker']['spins'] == 6783
+                and report['runtime_request']['sampling'] == SHARED_SAMPLING
+                and report['model']['phantom_sampling']['sampling'] == SHARED_SAMPLING,
+                'Shared phantom provenance mismatch')
+        absolute = report['model']['through_plane_absolute_phase_bound_rad']
+        require(isinstance(absolute,(int,float)) and not isinstance(absolute,bool)
+                and np.isfinite(absolute) and 0 <= absolute <= MAX_THROUGH_PLANE_PHASE_SPAN_RAD,
+                'Missing or excessive absolute normal phase bound')
+    else:
+        require('slice_geometry' not in report['model'], 'Unexpected slice geometry for central slab')
+        directions = check_koma_preview_profile(snapshot)
     require(report['schema_version'] == 1 and report['backend'] == 'koma'
             and report['execution_sha256'] == snapshot['execution_sha256']
             and report['worker']['execution_sha256'] == snapshot['execution_sha256']
@@ -61,6 +90,19 @@ def check_report(snapshot, report):
             and r['receiver_channels'] == 1 and r['trajectory_dimensions'] == 3,
             'Acquisition report dimensions disagree with execution')
     np.testing.assert_array_equal(r['logical_to_scanner'], directions)
+    if shared:
+        require('position_m' in r and 'adc_event_ids' in r, 'Shared MRD lacks geometry/event provenance')
+        np.testing.assert_array_equal(r['adc_event_ids'],
+            [row['adc_block_id'] for row in model['slice_geometry']['excitations']])
+    np.testing.assert_allclose(r.get('position_m',[0.,0.,0.]), position, atol=1e-12, rtol=0)
+    # New provenance is optional for historical v1 acquisitions, but if
+    # present it must agree with the source-specific signal contract.
+    if 'phase_convention' in r or 'trajectory_source' in r or 'adc_event_ids' in r:
+        require(r.get('phase_convention') == PHASE_CONVENTION
+                and r.get('trajectory_source') == 'koma_simulated', 'Koma signal convention mismatch')
+        ids = np.asarray(r.get('adc_event_ids'))
+        require(ids.shape == (ny,) and ids.dtype.kind in 'iu' and np.all(ids > 0)
+                and np.all(ids[1:] > ids[:-1]), 'Invalid Koma ADC event identities')
     return directions
 
 
@@ -80,18 +122,37 @@ def check_header(header, metadata, execution_sha, ismrmrd):
     np.testing.assert_allclose(header.sequenceParameters.TE, [metadata['te_s']*1000], atol=1e-6, rtol=1e-7)
     np.testing.assert_allclose(header.sequenceParameters.TR, [metadata['tr_s']*1000], atol=1e-6, rtol=1e-7)
     sys = header.acquisitionSystemInformation
-    require(sys.systemVendor == 'KomaMRI' and sys.receiverChannels == 1,
-            'Unexpected vendor or coil count; not a native Koma acquisition')
+    require(sys.receiverChannels == 1, 'Current reconstruction requires one receive channel')
     pairs = [(p.name,p.value) for p in header.userParameters.userParameterString]
     fields = dict(pairs)
     require(len(fields) == len(pairs) and fields.get('MRI4ALL.ExecutionSHA256') == execution_sha
             and fields.get('MRI4ALL.TrajectoryConvention') == CONVENTION,
             'MRD provenance or trajectory convention mismatch')
+    return fields
 
 
-def check_acquisitions(acqs, metadata, directions):
+def check_koma_header(header, fields, report):
+    require(header.acquisitionSystemInformation.systemVendor == 'KomaMRI',
+            'Unexpected vendor; not a native Koma acquisition')
+    if report['model']['phantom'] == SHARED_PHANTOM_NAME:
+        scope = SHARED_GEOMETRY_SCOPE
+        if report['model'].get('fov_position') is not None:
+            from sequence_backend.fov_position import FOV_GEOMETRY_SCOPE
+            scope = FOV_GEOMETRY_SCOPE
+        require(fields.get('MRI4ALL.GeometryScope') == scope, 'Missing verified shared geometry scope')
+    keys = ('MRI4ALL.AcquisitionBackend', 'MRI4ALL.PhaseConvention', 'MRI4ALL.TrajectorySource')
+    r = report['mrd']
+    if any(key in fields for key in keys) or any(key in r for key in ('phase_convention', 'trajectory_source', 'adc_event_ids')):
+        require(tuple(fields.get(key) for key in keys) == ('koma', PHASE_CONVENTION, 'koma_simulated')
+                and r.get('phase_convention') == PHASE_CONVENTION
+                and r.get('trajectory_source') == 'koma_simulated'
+                and 'adc_event_ids' in r, 'MRD/report signal convention mismatch')
+
+
+def check_acquisitions(acqs, metadata, directions, *, grid=None, position_m=None):
     nx, ny, nz = metadata['encoded_matrix']
     require(len(acqs) == ny, 'MRD readout count mismatch')
+    position_mm = (np.zeros(3) if position_m is None else np.asarray(position_m)*1000).astype(np.float32)
     lin = []
     for i, a in enumerate(acqs):
         require(a.scan_counter == i and a.flags == 0 and a.encoding_space_ref == 0
@@ -108,7 +169,7 @@ def check_acquisitions(acqs, metadata, directions):
                 and np.all(np.isfinite(a.data)) and np.all(np.isfinite(a.traj)),
                 'Nonfinite or invalid MRD samples')
         np.testing.assert_array_equal(np.column_stack((a.read_dir,a.phase_dir,a.slice_dir)), directions)
-        np.testing.assert_array_equal(a.position, [0.,0.,0.])
+        np.testing.assert_array_equal(a.position, position_mm)
         lin.append(int(a.idx.kspace_encode_step_1))
     require(sorted(lin) == list(range(ny)), 'Incomplete or duplicate LIN coverage')
     dwell = np.asarray([a.sample_time_us for a in acqs], dtype=float)
@@ -117,59 +178,101 @@ def check_acquisitions(acqs, metadata, directions):
     traj = np.stack([a.traj for a in acqs])
     require(np.max(np.abs(data)) > 0, 'Empty MRD signal')
     k_scanner = (traj.astype(float).reshape(-1,3)/metadata['encoded_fov_m']) @ directions.T
-    audit = audit_grid(k_scanner.T, [nx]*ny, {'LIN': lin}, metadata['encoded_matrix'], metadata['encoded_fov_m'])
-    require(audit['status'] == 'passed_grid_only'
-            and audit['positive_x_readouts'] == ny
-            and audit['lin_to_scanner_y_sign'] == directions[1,1],
-            'Stored MRD trajectory disagrees with the declared Cartesian profile')
+    audit = audit_acquisition_grid(k_scanner,metadata,directions,{'LIN':lin},grid)
     return data, traj, np.argsort(lin), audit
 
 
-def reconstruct_mrd(path, snapshot, report):
-    """Return the complex image in logical (phase, read) order and diagnostics."""
-    import ismrmrd
+def _exact_mrpro_trajectory(xyz):
+    """Construct an uncompressed KTrajectory from a 6D logical XYZ array.
+
+    In MRpro 0.261015, repeat_detection_tolerance=None disables the
+    KTrajectory-specific compression, but Dataclass.__post_init__ separately
+    compresses repeats (including near repeats) unless the class opts out.
+    Disable both; the ordinary MRpro KData sorter is still checked below.
+    """
     import torch
-    from mrpro.data import KData, KTrajectory
+    from mrpro.data import KTrajectory
+
+    class ExactKTrajectory(KTrajectory, auto_reduce_repeats=False):
+        """Use the base class's documented subclass option, not a monkey patch."""
+
+    xyz = np.asarray(xyz)
+    require(xyz.ndim == 6 and xyz.shape[-1] == 3
+            and xyz.dtype.kind == 'f' and np.all(np.isfinite(xyz)),
+            'Expected a finite 6D logical XYZ trajectory')
+    # Independent copy: the MRD array must not share writable tensor storage.
+    tensor = torch.from_numpy(np.array(xyz, copy=True, order='C'))
+    trajectory = ExactKTrajectory.from_tensor(tensor, stack_dim=-1, axes_order='xyz',
+        repeat_detection_tolerance=None, grid_detection_tolerance=0.0)
+    for axis, key in enumerate(('kx','ky','kz')):
+        np.testing.assert_array_equal(getattr(trajectory,key).detach().cpu().numpy(),
+                                      xyz[...,axis], err_msg='Exact MRD trajectory was reduced')
+    return trajectory
+
+
+def _mrpro_reduce_coordinate_once(value):
+    """Independent numpy replay of the pinned MRpro real-coordinate reduction."""
+    # MRpro selects all singleton axes from the SAME original tensor, then
+    # slices them together. A second pass may reduce another axis that only
+    # became a near-repeat after the first pass. Do not round or average.
+    index = tuple(slice(0,1) if np.all(np.ptp(value, axis=dim) <= 1e-6)
+                  else slice(None) for dim in range(value.ndim))
+    return value[index]
+
+
+def _check_mrpro_reduced_coordinate(actual, expected):
+    """Check the sorted coordinate against exact MRD and MRpro's two reductions.
+
+    KData.reshape_by_idx constructs an ordinary KTrajectory (implicit
+    Dataclass reduction) and calls traj._reduce_repeats_() again. Its
+    input has not been reduced before sorting, because we use the exact
+    subclass. Accept only the exact full tensor or these exact reductions,
+    never a tolerance-based substitution or a different LIN permutation.
+    The validated reduced tensor is NOT used in the NUFFT.
+    """
+    actual, expected = np.asarray(actual), np.asarray(expected)
+    require(actual.ndim == expected.ndim == 5
+            and all(a == 1 or a == b for a,b in zip(actual.shape, expected.shape))
+            and np.all(np.isfinite(actual)) and np.all(np.isfinite(expected)),
+            'Invalid MRpro reduced trajectory shape or values')
+    once = _mrpro_reduce_coordinate_once(expected)
+    twice = _mrpro_reduce_coordinate_once(once)
+    require(any(np.array_equal(actual, candidate) for candidate in (expected, once, twice)),
+            'Unexpected MRpro trajectory sorting/reduction')
+
+
+def _reconstruct_aligned_2d(header, acqs, m, data, traj, order):
+    """Common numerical core; called only after MRD and source admission."""
+    import torch
+    from mrpro.data import KData
     from mrpro.operators import NonUniformFastFourierOp
 
-    require(version('mrpro') == '0.261015' and version('ismrmrd') == '1.14.2',
-            'MRpro/ISMRMRD version differs from the verified interface')
-    directions = check_report(snapshot, report)
-    path = checked_file(path)
-    sha = digest(path)
-    require(sha == report['mrd']['sha256'], 'MRD SHA256 mismatch')
-    m = snapshot['validation']['metadata']
     nx, ny, _ = m['encoded_matrix']
     rx, ry, _ = m['recon_matrix']
-    # Dataset API in ISMRMRD 1.14.2 opens read/write; use a read-only File
-    # handle instead so reconstruction cannot modify the original raw data.
-    with ismrmrd.File(str(path), 'r') as f:
-        ds = f['dataset']
-        header = ds.header
-        require(len(ds.acquisitions) == ny, 'MRD readout count mismatch')
-        acqs = list(ds.acquisitions)
-    check_header(header,m,snapshot['execution_sha256'],ismrmrd)
-    data, traj, order, audit = check_acquisitions(acqs,m,directions)
-    # Give MRpro chronological samples; it sorts data and trajectory together
-    # by encoding indices. Check the sort against the independent LIN order.
-    kt = KTrajectory.from_tensor(torch.from_numpy(traj[:,None,None,None,:,:]),
-                                 stack_dim=-1, axes_order='xyz',
-                                 repeat_detection_tolerance=None, grid_detection_tolerance=0.0)
+    # Give MRpro the EXACT chronological samples. A normal KTrajectory
+    # constructor would compress the original first readout before LIN sort.
+    kt = _exact_mrpro_trajectory(traj[:,None,None,None,:,:])
     kd = KData.from_ismrmrd(header, acqs, trajectory=kt, acquisition_filter_criterion=None)
     expected_shape = (1,1,1,ny,nx)
     require(tuple(kd.data.shape) == expected_shape, 'Unexpected MRpro k-space layout')
     require(tuple(kd.header.encoding_matrix.zyx) == (1,ny,nx)
             and tuple(kd.header.recon_matrix.zyx) == (1,ry,rx), 'MRpro matrix mismatch')
     np.testing.assert_array_equal(kd.data.detach().cpu().numpy().reshape(ny,nx), data[order,0,:])
+    # Validate MRpro's data sorting above and its trajectory reduction here.
+    # Its reshape_by_idx compresses near repeats even when construction set
+    # repeat_detection_tolerance=None. Work from the independent LIN order.
+    exact_xyz = np.ascontiguousarray(traj[order][None,None,None,:,:,:])
     for axis, key in enumerate(('kx','ky','kz')):
-        t = getattr(kd.traj,key).expand(expected_shape).cpu().numpy().reshape(ny,nx)
-        np.testing.assert_array_equal(t,traj[order,:,axis])
-    # Single-slice signal: Koma includes the through-plane spin distribution,
-    # and acquisition has bounded the phase variation due to sampled kz.
-    # Keep all three physical coordinates in MRD; the image is a 2D projection,
-    # not a reconstructed volume. Use encoded matrix for scaling, including OS.
+        _check_mrpro_reduced_coordinate(getattr(kd.traj,key).detach().cpu().numpy(),
+                                        exact_xyz[...,axis])
+    # Do not let the operator input silently compress the original samples
+    # again. Keep the physical normal coordinate as well; the admitted 2D
+    # projection operator deliberately uses the read/phase coordinates.
+    exact_traj = _exact_mrpro_trajectory(exact_xyz)
+    # Source admission has established the single-plane model. Keep all
+    # three trajectory coordinates; use encoded matrix for scaling, including OS.
     op = NonUniformFastFourierOp(direction=('y','x'), recon_matrix=kd.header.recon_matrix,
-                                 encoding_matrix=kd.header.encoding_matrix,traj=kd.traj)
+                                 encoding_matrix=kd.header.encoding_matrix,traj=exact_traj)
     with torch.no_grad():
         image, = op.H(kd.data)
         require(tuple(image.shape) == (1,1,1,ry,rx), 'Unexpected MRpro image layout')
@@ -180,13 +283,50 @@ def reconstruct_mrd(path, snapshot, report):
     image = image.detach().cpu().numpy().reshape(ry,rx)
     require(np.all(np.isfinite(image)) and np.max(np.abs(image)) > 0 and np.isfinite(residual),
             'Nonfinite or empty reconstructed image')
+    return image, residual, expected_shape
+
+
+def reconstruct_mrd(path, snapshot, report):
+    """Return the complex image in logical (phase, read) order and diagnostics."""
+    import ismrmrd
+
+    require(version('mrpro') == '0.261015' and version('ismrmrd') == '1.14.2',
+            'MRpro/ISMRMRD version differs from the verified interface')
+    directions = check_report(snapshot, report)
+    path = checked_file(path)
+    sha = digest(path)
+    require(sha == report['mrd']['sha256'], 'MRD SHA256 mismatch')
+    m = snapshot['validation']['metadata']
+    nx, ny, _ = m['encoded_matrix']
+    # Dataset API in ISMRMRD 1.14.2 opens read/write; use a read-only File
+    # handle instead so reconstruction cannot modify the original raw data.
+    with ismrmrd.File(str(path), 'r') as f:
+        ds = f['dataset']
+        header = ds.header
+        require(len(ds.acquisitions) == ny, 'MRD readout count mismatch')
+        acqs = list(ds.acquisitions)
+    fields = check_header(header,m,snapshot['execution_sha256'],ismrmrd)
+    check_koma_header(header, fields, report)
+    shared = report['model']['phantom'] == SHARED_PHANTOM_NAME
+    position = report['mrd'].get('position_m',[0.,0.,0.])
+    geometry_scope = SHARED_GEOMETRY_SCOPE if shared else 'synthetic_single_slice_projection_not_patient_geometry'
+    if report['model'].get('fov_position') is not None:
+        from sequence_backend.fov_position import FOV_GEOMETRY_SCOPE
+        geometry_scope = FOV_GEOMETRY_SCOPE
+    data, traj, order, audit = check_acquisitions(acqs,m,directions,
+        grid=snapshot['validation']['grid'], position_m=position)
+    if shared:
+        k = (traj.astype(float).reshape(-1,3)/m['encoded_fov_m']) @ directions.T
+        shared_normal_phase_bounds(k,directions)
+    image, residual, expected_shape = _reconstruct_aligned_2d(header, acqs, m, data, traj, order)
     require(digest(path) == sha, 'MRD changed during reconstruction')
     return image, dict(schema_version=1, engine='mrpro', mrpro_version=version('mrpro'),
                        ismrmrd_version=version('ismrmrd'), torch_version=version('torch'),
                        algorithm='2d_exact_trajectory_nufft_adjoint',
                        status='reconstructed_simulation_preview', execution_sha256=snapshot['execution_sha256'],
                        mrd_sha256=sha, trajectory_convention=CONVENTION,
-                       logical_to_scanner=directions.tolist(),
+                       logical_to_scanner=directions.tolist(), position_m=position,
+                       physical_grid_audit_axes='logical_xyz' if snapshot['validation']['grid'].get('profile') == 'oriented_single_plane_cartesian_grid_v1' else 'scanner_xyz',
                        recon_matrix=m['recon_matrix'], recon_fov_m=m['recon_fov_m'],
                        encoded_matrix=m['encoded_matrix'], encoded_fov_m=m['encoded_fov_m'],
                        image_axis_order='phase_read', data_shape=list(expected_shape),
@@ -194,7 +334,7 @@ def reconstruct_mrd(path, snapshot, report):
                        image_magnitude_peak=float(np.max(np.abs(image))),
                        forward_residual_nrmse=residual, residual_scope='diagnostic_only',
                        mrd_grid_max_error_cells_xyz=audit['max_grid_error_cells_xyz'],
-                       geometry_scope='synthetic_single_slice_projection_not_patient_geometry',
+                       geometry_scope=geometry_scope,
                        acquisition_model=report['model'],
                        additional_phase_correction=False, hardware='not_checked')
 
@@ -209,6 +349,16 @@ def reconstruct(folder, output):
     snapshot = read_snapshot(source)
     raw = folder/'rawdata'
     report = json.loads(checked_file(raw/'acquisition.json').read_text(encoding='utf-8'))
+    if report['model']['phantom'] == SHARED_PHANTOM_NAME:
+        geometry = report['model']['slice_geometry']
+        verified = audit_slice_file(source/'execution.seq',geometry['prescribed_normal'],geometry['prescribed_plane_offset_m'])
+        require(verified == geometry, 'Stored RF audit differs from exact execution')
+        from sequence_backend.fov_position import audit_fov_execution
+        positioned = audit_fov_execution(source/'execution.seq',snapshot)
+        require(positioned == snapshot['validation'].get('fov_position') == report['model'].get('fov_position'),
+                'Stored FOV audit differs from exact execution')
+        require(digest(checked_file(raw/'phantom_spins.tsv')) == report['model']['phantom_sampling']['file_sha256'],
+                'Shared phantom file hash mismatch')
     image, result = reconstruct_mrd(raw/'acquisition.mrd',snapshot,report)
     with tempfile.TemporaryDirectory(prefix='.mrpro-stage-',dir=output.parent) as tmp:
         stage = Path(tmp)/'result'

@@ -4,7 +4,7 @@ from pathlib import Path
 from common import helper, queue, task
 from common.constants import mri4all_files, mri4all_paths, mri4all_taskdata
 from common.logger import get_logger
-from common.koma_preview import validate_cpu_capacity
+from common.koma_preview import validate_cpu_capacity, preview_acquire_kwargs
 
 from .pulseq_backend import acquire
 
@@ -30,7 +30,7 @@ def process_imported_task(folder, scan_task, notify):
             raise RuntimeError('Unable to persist acquisition start')
         notify(f'KomaMRI simulation (CPU, {options.threads} threads, {options.sampling})...')
         acquire(folder / mri4all_taskdata.SEQ, folder / mri4all_taskdata.RAWDATA,
-                stop_path=folder / mri4all_files.STOP, **options.model_dump())
+                stop_path=folder / mri4all_files.STOP, **preview_acquire_kwargs(options))
         scan_task.journal.acquisition_end = helper.get_datetime()
         raw_only = scan_task.pulseq.acquisition_mode == 'koma_raw_only'
         scan_task.pulseq.status = 'acquired_raw_only' if raw_only else 'acquired_pending_recon'
