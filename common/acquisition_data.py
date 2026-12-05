@@ -71,8 +71,9 @@ def audit_acquisition_grid(k_scanner, metadata, directions, labels, grid=None, *
     return audit
 
 
-def validate_acquisition(a, snapshot):
+def validate_acquisition(a, snapshot, *, slice_index=0):
     """Reject invalid data; never normalize, reorder, conjugate or snap it."""
+    require(type(slice_index) is int and 0 <= slice_index <= 65535, 'Invalid slice index')
     require(isinstance(a, AcquisitionData), 'Expected AcquisitionData')
     require(isinstance(a.execution_sha256, str)
             and re.fullmatch(r'[0-9a-f]{64}', a.execution_sha256) is not None
@@ -111,6 +112,8 @@ def validate_acquisition(a, snapshot):
         require(v.shape == (ny,) and v.dtype.kind in 'iu', f'Invalid ADC label {name}')
         if name == 'LIN':
             require(sorted(v.tolist()) == list(range(ny)), 'Incomplete or duplicate LIN coverage')
+        elif name == 'SLC':
+            require(np.all(v == slice_index), 'Unexpected SLC for acquisition group')
         elif name == 'IMA':
             require(np.all((v == 0) | (v == 1)), 'Invalid IMA label')
         else:

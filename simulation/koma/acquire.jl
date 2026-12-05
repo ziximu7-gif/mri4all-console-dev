@@ -46,6 +46,7 @@ all(isfinite, signal) && all(isfinite, k) && all(isfinite, sampling_times) || er
 bytes2hex(sha256(read(source))) == expected_hash || error("Execution changed during simulation")
 writedlm(joinpath(output, "adc_samples.tsv"), hcat(sampling_times, k, real(signal), imag(signal)), '\t')
 writedlm(joinpath(output, "adc_events.tsv"), adc_rows, '\t')
+writedlm(joinpath(output, "adc_slices.tsv"), hcat(active_adc, [labels[b].SLC for b in active_adc]), '\t')
 writedlm(joinpath(output, "rf_centers.tsv"), rf_rows, '\t')
 open(joinpath(output, "koma_info.txt"), "w") do io
     println(io, expected_hash)

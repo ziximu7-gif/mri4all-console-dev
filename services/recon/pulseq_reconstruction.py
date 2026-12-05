@@ -158,20 +158,22 @@ def check_koma_header(header, fields, report):
                 and 'adc_event_ids' in r, 'MRD/report signal convention mismatch')
 
 
-def check_acquisitions(acqs, metadata, directions, *, grid=None, position_m=None, prescribed_frame=None):
+def check_acquisitions(acqs, metadata, directions, *, grid=None, position_m=None, prescribed_frame=None,
+                       first_readout=0, slice_index=0):
     nx, ny, nz = metadata['encoded_matrix']
     require(len(acqs) == ny, 'MRD readout count mismatch')
     position_mm = (np.zeros(3) if position_m is None else np.asarray(position_m)*1000).astype(np.float32)
     lin = []
     for i, a in enumerate(acqs):
-        require(a.scan_counter == i and a.flags == 0 and a.encoding_space_ref == 0
+        require(a.scan_counter == first_readout+i and a.idx.slice == slice_index
+                and a.flags == 0 and a.encoding_space_ref == 0
                 and a.active_channels == a.available_channels == 1
                 and a.number_of_samples == nx and a.trajectory_dimensions == 3
                 and a.discard_pre == a.discard_post == 0
                 and a.center_sample == metadata['center_sample']
                 and np.isfinite(a.sample_time_us) and a.sample_time_us > 0,
                 'Unexpected acquisition header, flags, sample layout, or dwell')
-        require(all(getattr(a.idx,k) == 0 for k in ('kspace_encode_step_2', 'average', 'slice',
+        require(all(getattr(a.idx,k) == 0 for k in ('kspace_encode_step_2', 'average',
                                                   'contrast', 'phase', 'repetition', 'set', 'segment')),
                 'Unsupported encoding counter')
         require(a.data.shape == (1,nx) and a.traj.shape == (nx,3)

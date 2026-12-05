@@ -119,6 +119,14 @@ def describe(source):
 
 
 def measure_gre(seq):
+    """Explicit Localizer profile, otherwise the unchanged single-plane path."""
+    if 'MRI4ALLLocalizerProfile' in getattr(seq, 'definitions', {}):
+        from .localizer import measure_localizer_gre
+        return measure_localizer_gre(seq, _measure_single_plane_gre)
+    return _measure_single_plane_gre(seq)
+
+
+def _measure_single_plane_gre(seq):
     """Measure GRE timing along the physical straight readout axis."""
     import numpy as np
     k, _, exc, ref, adc_times = seq.calculate_kspace()

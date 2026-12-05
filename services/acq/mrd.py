@@ -14,24 +14,84 @@ from common.acquisition_data import TRAJECTORY_CONVENTION, validate_acquisition
 from sequence_backend.snapshot import require
 
 
-def write_mrd(path, snapshot, acquisition):
-    import ismrmrd
+# Shared writer preamble for existing write_mrd and grouped acquisitions.
+def prepare_mrd_groups(groups):
+    """Prepare validated readout groups in original order, with actual SLC.
 
-    validate_acquisition(acquisition, snapshot)
-    m = snapshot['validation']['metadata']
+    Each context is a verified view of one execution, not a separately
+    generated sequence. The group count and all geometry are fixed upstream.
+    This helper never changes the complex signal or physical trajectory.
+    """
+    groups = tuple(groups)
+    require(bool(groups) and len(groups) <= 65536, 'Missing or excessive MRD groups')
+    first, first_acq = groups[0]
+    m = first['validation']['metadata']
     nx, ny, nz = map(int, m['encoded_matrix'])
     fov = np.asarray(m['encoded_fov_m'], dtype=float)
-    directions = np.asarray(acquisition.logical_to_scanner, dtype=float)
-    position_mm = np.asarray(acquisition.position_m, dtype=float) * 1000
-    lin = np.asarray(acquisition.labels['LIN'])
-    par = np.asarray(acquisition.labels.get('PAR', np.zeros(ny, dtype=int)))
-    dwell = np.asarray(acquisition.dwell_s, dtype=float)
+    rows = []
+    for slc, (context, a) in enumerate(groups):
+        require(context['execution_sha256'] == first['execution_sha256']
+                and context['validation']['metadata'] == m,
+                'MRD groups must share one execution and encoding space')
+        validate_acquisition(a, context, slice_index=slc)
+        require(len(groups) == 1 or 'SLC' in a.labels, 'Grouped MRD requires explicit SLC')
+        require(a.system == first_acq.system and a.backend == first_acq.backend
+                and a.phase_convention == first_acq.phase_convention
+                and a.trajectory_source == first_acq.trajectory_source
+                and a.signal.shape[1] == first_acq.signal.shape[1],
+                'MRD group signal/system convention mismatch')
+        directions = np.asarray(a.logical_to_scanner, dtype=float)
+        position_mm = np.asarray(a.position_m, dtype=float)*1000
+        data = np.asarray(a.signal).astype(np.complex64)
+        k = np.asarray(a.trajectory, dtype=float).reshape(-1,3)
+        traj = ((k @ directions)*fov).reshape(ny,nx,3).astype(np.float32)
+        require(np.all(np.isfinite(data)) and np.all(np.isfinite(traj))
+                and np.all(np.isfinite(position_mm.astype(np.float32))),
+                'MRD float32 conversion overflow')
+        if rows:
+            prev = groups[slc-1][1]
+            require(a.adc_event_ids[0] > prev.adc_event_ids[-1]
+                    and a.sample_times_s[0,0] > prev.sample_times_s[-1,-1],
+                    'MRD groups overlap or are out of chronological order')
+            np.testing.assert_allclose(a.dwell_s, first_acq.dwell_s[0],rtol=0,atol=1e-12)
+        k_back = (traj.astype(float).reshape(-1,3)/fov) @ directions.T
+        rows.append(dict(slc=slc, first_readout=slc*ny, readouts=ny,
+            data=data, traj=traj, directions=directions, position_mm=position_mm,
+            lin=np.asarray(a.labels['LIN']), par=np.asarray(a.labels.get('PAR',np.zeros(ny,dtype=int))),
+            dwell=np.asarray(a.dwell_s,dtype=float), adc_event_ids=np.asarray(a.adc_event_ids),
+            trajectory_float32_max_error_cycles_m=float(np.max(np.abs(k_back-k)))))
+    return rows
+
+
+def write_mrd(path, snapshot, acquisition):
+    """The original one-plane entry point and report contract."""
+    return _write_mrd(path, ((snapshot, acquisition),))
+
+
+def write_grouped_mrd(path, groups):
+    """One ISMRMRD dataset with SLC-indexed full Cartesian 2D groups."""
+    groups = tuple(groups)
+    require(len(groups) >= 2, 'Grouped writer needs multiple explicit slices')
+    return _write_mrd(path, groups)
+
+
+def _write_mrd(path, groups):
+    import ismrmrd
+
+    rows = prepare_mrd_groups(groups)
+    snapshot, acquisition = groups[0]
+    m = snapshot['validation']['metadata']
+    nx, ny, nz = map(int,m['encoded_matrix'])
+    total_readouts = len(rows)*ny
     system = acquisition.system
-    k = np.asarray(acquisition.trajectory, dtype=float).reshape(-1, 3)
-    data = np.asarray(acquisition.signal).astype(np.complex64)
-    channels = data.shape[1]
-    traj = ((k @ directions) * fov).reshape(ny, nx, 3).astype(np.float32)
-    require(np.all(np.isfinite(data)) and np.all(np.isfinite(traj)), 'MRD float32 conversion overflow')
+    channels = rows[0]['data'].shape[1]
+    # Flatten only chronological groups. Geometry is selected per acquisition.
+    data = np.concatenate([r['data'] for r in rows],axis=0)
+    traj = np.concatenate([r['traj'] for r in rows],axis=0)
+    lin = np.concatenate([r['lin'] for r in rows])
+    par = np.concatenate([r['par'] for r in rows])
+    dwell = np.concatenate([r['dwell'] for r in rows])
+    adc_event_ids = np.concatenate([r['adc_event_ids'] for r in rows])
     x = ismrmrd.xsd
 
     def space(matrix, fov_m):
@@ -44,7 +104,7 @@ def write_mrd(path, snapshot, acquisition):
     limits = x.encodingLimitsType(kspace_encoding_step_0=limit(nx, m['center_sample']),
           kspace_encoding_step_1=limit(ny, m['center_line']), kspace_encoding_step_2=limit(nz, m['center_partition']))
     for key in ('average', 'slice', 'contrast', 'phase', 'repetition', 'set', 'segment'):
-        setattr(limits, key, limit(1, 0))
+        setattr(limits, key, limit(len(rows) if key == 'slice' else 1, 0))
     hdr = x.ismrmrdHeader(experimentalConditions=x.experimentalConditionsType(
         H1resonanceFrequency_Hz=system.resonance_frequency_hz))
     hdr.acquisitionSystemInformation = x.acquisitionSystemInformationType(
@@ -69,7 +129,9 @@ def write_mrd(path, snapshot, acquisition):
     require(not path.exists() and not path.is_symlink(), 'Refusing to overwrite an MRD acquisition')
     with ismrmrd.Dataset(str(path), 'dataset', create_if_needed=True) as ds:
         ds.write_xml_header(hdr.toXML())
-        for i in range(ny):
+        for i in range(total_readouts):
+            row = rows[i//ny]
+            directions, position_mm = row['directions'], row['position_mm']
             acq = ismrmrd.Acquisition.from_array(data[i], traj[i])
             acq.scan_counter = i
             acq.acquisition_time_stamp = 0
@@ -77,7 +139,7 @@ def write_mrd(path, snapshot, acquisition):
             acq.sample_time_us = float(dwell[i]*1e6)
             acq.idx.kspace_encode_step_1 = int(lin[i])
             acq.idx.kspace_encode_step_2 = int(par[i])
-            acq.idx.slice = 0
+            acq.idx.slice = row['slc']
             acq.read_dir = tuple(directions[:, 0])
             acq.phase_dir = tuple(directions[:, 1])
             acq.slice_dir = tuple(directions[:, 2])
@@ -86,9 +148,12 @@ def write_mrd(path, snapshot, acquisition):
             ds.append_acquisition(acq)
     with ismrmrd.Dataset(str(path), 'dataset', create_if_needed=False) as ds:
         read_header = x.CreateFromDocument(ds.read_xml_header())
-        require(ds.number_of_acquisitions() == ny, 'MRD readout count mismatch')
+        require(ds.number_of_acquisitions() == total_readouts, 'MRD readout count mismatch')
         # Compare header fields independently of the serialized Python object.
         encoding = read_header.encoding[0]
+        slice_limit = encoding.encodingLimits.slice
+        require((slice_limit.minimum,slice_limit.maximum,slice_limit.center) == (0,len(rows)-1,0),
+                'MRD SLC limits changed')
         require(read_header.acquisitionSystemInformation.systemVendor == system.vendor
                 and read_header.acquisitionSystemInformation.receiverChannels == channels,
                 'MRD system information mismatch')
@@ -97,8 +162,11 @@ def write_mrd(path, snapshot, acquisition):
             np.testing.assert_array_equal([s.matrixSize.x, s.matrixSize.y, s.matrixSize.z], matrix)
             np.testing.assert_allclose([s.fieldOfView_mm.x, s.fieldOfView_mm.y, s.fieldOfView_mm.z],
                                        np.asarray(fov_m)*1000, atol=1e-6, rtol=1e-7)
-        for i in range(ny):
+        for i in range(total_readouts):
+            row = rows[i//ny]
+            directions, position_mm = row['directions'], row['position_mm']
             a = ds.read_acquisition(i)
+            require(a.scan_counter == i and a.idx.slice == row['slc'], 'MRD SLC/order mismatch')
             np.testing.assert_array_equal(a.data, data[i])
             np.testing.assert_array_equal(a.traj, traj[i])
             require(a.idx.kspace_encode_step_1 == int(lin[i]) and a.idx.kspace_encode_step_2 == int(par[i])
@@ -109,12 +177,18 @@ def write_mrd(path, snapshot, acquisition):
             np.testing.assert_array_equal(np.column_stack((a.read_dir, a.phase_dir, a.slice_dir)),
                                           directions.astype(np.float32))
             np.testing.assert_array_equal(a.position, position_mm.astype(np.float32))
-    k_back = (traj.astype(float).reshape(-1, 3)/fov) @ directions.T
-    return dict(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), readouts=ny,
+    report = dict(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), readouts=total_readouts,
                 samples_per_readout=nx, receiver_channels=channels, trajectory_dimensions=3,
-                adc_event_ids=np.asarray(acquisition.adc_event_ids).tolist(),
+                adc_event_ids=adc_event_ids.tolist(),
                 phase_convention=acquisition.phase_convention, trajectory_source=acquisition.trajectory_source,
-                logical_to_scanner=directions.tolist(), position_m=np.asarray(acquisition.position_m).tolist(),
-                trajectory_float32_max_error_cycles_m=float(np.max(np.abs(k_back-k))),
-                signal_peak=float(np.max(np.abs(data))),
-                roundtrip='passed')
+                trajectory_float32_max_error_cycles_m=max(r['trajectory_float32_max_error_cycles_m'] for r in rows),
+                signal_peak=float(np.max(np.abs(data))), roundtrip='passed')
+    if len(rows) == 1:
+        report.update(logical_to_scanner=rows[0]['directions'].tolist(),
+                      position_m=np.asarray(acquisition.position_m).tolist())
+    else:
+        report['groups'] = [dict(slc=r['slc'], first_readout=r['first_readout'], readouts=r['readouts'],
+              logical_to_scanner=r['directions'].tolist(), position_m=(r['position_mm']/1000).tolist(),
+              adc_event_ids=r['adc_event_ids'].tolist(),
+              trajectory_float32_max_error_cycles_m=r['trajectory_float32_max_error_cycles_m']) for r in rows]
+    return report
