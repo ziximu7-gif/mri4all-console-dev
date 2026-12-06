@@ -1164,10 +1164,19 @@ class ExaminationWindow(QMainWindow):
                             return
                     from services.ui.koma_preview_dialog import KomaPreviewDialog
                     dialog = KomaPreviewDialog(text, self, snapshot=snapshot)
-                    if dialog.exec_() == QDialog.Accepted:
+                    result = dialog.exec_()
+                    if result == QDialog.Accepted:
                         task.schedule_koma(scan_path, options=dialog.options())
                         self.sync_queue_widget(False)
                         self.set_status_message("Koma simulation queued")
+                    elif result == KomaPreviewDialog.HardwareCompile:
+                        task.schedule_marcos_compile(scan_path)
+                        self.sync_queue_widget(False)
+                        self.set_status_message("MaRCoS offline hardware preparation queued")
+                    elif result == KomaPreviewDialog.HardwareRun:
+                        task.schedule_marcos_run(scan_path)
+                        self.sync_queue_widget(False)
+                        self.set_status_message("MaRCoS hardware request queued; site authorization required")
                 else:
                     options = scan_task.pulseq.koma_preview
                     if options is not None:
@@ -1178,7 +1187,17 @@ class ExaminationWindow(QMainWindow):
                         if isinstance(options, SharedWaterPreviewOptions):
                             text += (f"Requested scanner plane: {options.normal_axis.upper()} = "
                                      f"{options.offset_mm:g} mm\n")
-                    if scan_task.pulseq.status == "acquired_raw_only":
+                    if scan_task.pulseq.status == "hardware_prepared":
+                        text += ("\nMaRCoS machine code prepared OFFLINE. No hardware execution or ADC data.\nReport: "
+                                 + str(Path(scan_path) / mri4all_taskdata.OTHER / 'marcos' / 'report.json'))
+                    elif scan_task.pulseq.status == "hardware_rx0_acquired":
+                        text += ("\nMaRCoS RX0 received in original complex format. No MRD or reconstruction.\nRaw: "
+                                 + str(Path(scan_path) / mri4all_taskdata.RAWDATA / 'raw.npy')
+                                 + "\nExecution record: " + str(Path(scan_path) / mri4all_taskdata.OTHER / 'marcos' / 'execution_result.json'))
+                    elif scan_task.pulseq.acquisition_mode == "marcos_run":
+                        text += ("\nHardware request state: " + scan_entry.state
+                                 + "\nA failed/interrupted task is not evidence that scanner output stopped. Do not retry automatically.")
+                    elif scan_task.pulseq.status == "acquired_raw_only":
                         text += ("\nRaw acquisition complete; reconstruction not run.\nMRD: "
                                  + str(Path(scan_path) / mri4all_taskdata.RAWDATA / 'acquisition.mrd'))
                     elif scan_task.pulseq.status == "reconstructed":

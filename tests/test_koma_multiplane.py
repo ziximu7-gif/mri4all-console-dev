@@ -182,7 +182,7 @@ def test_fixed_water_contract():
         summarize_shared_phantom(spins,len(spins))
 
 
-def write_template(path,plane):
+def write_template(path,plane,*,dwell=40e-6):
     """Independent 16x16, 64 mm FOV selective GRE with editable TE/TR."""
     from sequence_backend.soft_delay import provider, measure_gre
     pp = official_pypulseq()
@@ -198,7 +198,6 @@ def write_template(path,plane):
     gr = pp.make_trapezoid(channel=select_axis,amplitude=-gs.amplitude/2,
                   rise_time=gs.rise_time,flat_time=gs.flat_time,fall_time=gs.fall_time,system=system)
     rf.freq_offset = gs.amplitude*normal_sign*offset
-    dwell = 40e-6
     amplitude = 1/(FOV*dwell)
     ro = pp.make_trapezoid(channel=read_axis,amplitude=amplitude,rise_time=100e-6,
                            flat_time=N*dwell,fall_time=100e-6,system=system)

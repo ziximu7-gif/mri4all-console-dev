@@ -228,7 +228,7 @@ def cl2bin(changelist, changelist_grad,
                 if msb:
                     if num_chgs[1]: # MSB buffer and not the first grad event on this timestep
                         # turn broadcast off if this isn't the first grad event on this timestep
-                        data = data & ~0x0100
+                        data = int(data) & ~0x0100
                         # return LSB back to old values, since this one is now done in the past
                         grad_vals[:] = grad_vals_old # revert the last known buffer values
                 # else:
@@ -292,7 +292,8 @@ def cl2bin(changelist, changelist_grad,
                     removed_instruction_warnings.append( "Instruction at tick {:d}, buffer {:d}, value 0x{:04x}, mask 0x{:04x} will have no effect. Skipping...".format(time, buf, val, mask) )
                 continue
             val_masked = val & mask
-            old_val_unmasked = current_bufs[buf] & ~mask
+            # Python integers preserve the original mask semantics on NumPy 2.x.
+            old_val_unmasked = int(current_bufs[buf]) & ~int(mask)
             new_val = old_val_unmasked | val_masked
             change_masks[buf] |= mask
             current_bufs[buf] = new_val

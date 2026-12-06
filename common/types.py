@@ -139,8 +139,8 @@ class PulseqTaskInfo(BaseModel):
     template_id: str
     protocol_id: str
     execution_sha256: str
-    status: Literal["validated_draft", "acquired_raw_only", "acquired_pending_recon", "reconstructed"] = "validated_draft"
-    acquisition_mode: Optional[Literal["koma_raw_only", "koma_mrpro"]] = None
+    status: Literal["validated_draft", "acquired_raw_only", "acquired_pending_recon", "reconstructed", "hardware_prepared", "hardware_rx0_acquired"] = "validated_draft"
+    acquisition_mode: Optional[Literal["koma_raw_only", "koma_mrpro", "marcos_compile", "marcos_run"]] = None
     koma_preview: Optional[PreviewOptions] = None
 
 

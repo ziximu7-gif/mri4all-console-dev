@@ -37,8 +37,8 @@ def create_task(
 ) -> str:
     """Publish a complete scan draft, or return an empty string on failure.
 
-    Imported Pulseq drafts have immutable inputs in seq/; only schedule_koma
-    may authorize the explicit simulation request.
+    Imported Pulseq drafts have immutable inputs in seq/; explicit scheduling
+    selects CPU simulation, offline preparation, or site-authorized acquisition.
     """
     scan_name = str(exam_id + mri4all_defs.SEP + f"scan_{scan_counter}")
     folder_name = Path(mri4all_paths.DATA_QUEUE_ACQ) / scan_name
@@ -105,7 +105,7 @@ def schedule_koma(folder, *, raw_only=False, options=None):
     """Explicitly queue an imported draft for CPU simulation, never hardware.
 
     Publish the request and PREPARED marker while holding the existing queue
-    lock. No other API needs to authorize imported tasks for acquisition.
+    lock. This entry point never selects a hardware execution mode.
     """
     from common.koma_preview import (default_koma_preview, parse_preview_options,
                                      validate_cpu_capacity, check_preview_request)
@@ -149,6 +149,56 @@ def schedule_koma(folder, *, raw_only=False, options=None):
         with tempfile.TemporaryDirectory(prefix=".schedule-", dir=folder) as tmp:
             candidate = Path(tmp) / mri4all_files.TASK
             candidate.write_text(json.dumps(scan_task.model_dump(), indent=4, allow_nan=False), encoding="utf-8")
+            candidate.replace(folder / mri4all_files.TASK)
+        (folder / mri4all_files.PREPARED).touch(exist_ok=False)
+    finally:
+        lock_file.unlink()
+
+
+def schedule_marcos_compile(folder):
+    """Queue offline legacy machine-code preparation; never authorize scanner output."""
+    _schedule_marcos(folder, 'marcos_compile')
+
+
+def schedule_marcos_run(folder):
+    """Queue an explicit request; the commissioned site adapter must authorize it in ACQ."""
+    from services.acq.marcos_live import live_unavailable_reason
+    reason = live_unavailable_reason()
+    if reason:
+        raise ValueError(reason)
+    _schedule_marcos(folder, 'marcos_run')
+
+
+def _schedule_marcos(folder, mode):
+    if mode not in ('marcos_compile', 'marcos_run'):
+        raise ValueError('Unknown MaRCoS queue mode')
+    from common.planned_task import require_committed_plan
+    from common.pulseq_planning import resolve_bound_reference
+    folder = Path(folder)
+    if folder.is_symlink() or folder.parent.resolve() != Path(mri4all_paths.DATA_QUEUE_ACQ).resolve():
+        raise ValueError("Only drafts in the acquisition queue may be scheduled")
+    lock_file = folder / mri4all_files.LOCK
+    lock_file.touch(exist_ok=False)
+    try:
+        scan_task = read_task(folder)
+        snapshot = read_imported_snapshot(folder, scan_task)
+        link = require_committed_plan(folder, scan_task, snapshot)
+        if link is not None:
+            resolve_bound_reference(link['plan']['reference'], mri4all_paths.DATA_COMPLETE,
+                                    scan_task.exam.id)
+        if (scan_task.pulseq.status != 'validated_draft' or scan_task.results
+                or scan_task.journal.fail_stage != 'none' or scan_task.journal.acquisition_start
+                or any((folder / state).exists() for state in
+                       (mri4all_files.PREPARED, mri4all_files.EDITING, mri4all_files.STOP))
+                or any((folder / mri4all_taskdata.RAWDATA).iterdir())
+                or any((folder / mri4all_taskdata.OTHER).iterdir())):
+            raise ValueError('Only an unscheduled, empty imported draft can be prepared')
+        scan_task.pulseq.acquisition_mode = mode
+        scan_task.pulseq.koma_preview = None
+        scan_task.journal.prepared_at = helper.get_datetime()
+        with tempfile.TemporaryDirectory(prefix='.schedule-', dir=folder) as tmp:
+            candidate = Path(tmp) / mri4all_files.TASK
+            candidate.write_text(json.dumps(scan_task.model_dump(), indent=4, allow_nan=False), encoding='utf-8')
             candidate.replace(folder / mri4all_files.TASK)
         (folder / mri4all_files.PREPARED).touch(exist_ok=False)
     finally:
@@ -255,7 +305,7 @@ def set_task_state(folder: str, state: str, value: bool) -> bool:
         scan_task = read_task(folder)
         if (scan_task is None or scan_task.pulseq is not None
                 or scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ):
-            log.error("Imported Pulseq tasks must use the explicit Koma scheduling interface")
+            log.error("Imported Pulseq tasks must use the explicit backend scheduling interface")
             return False
 
     lock_file = Path(folder) / mri4all_files.LOCK

@@ -1,7 +1,7 @@
-"""Explicit simulation-only launch dialog for an imported execution snapshot."""
+"""Explicit simulation, offline compile, or site-authorized acquisition request."""
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QLabel,
-                             QSpinBox, QVBoxLayout, QComboBox, QDoubleSpinBox)
+                             QSpinBox, QVBoxLayout, QComboBox, QDoubleSpinBox, QMessageBox)
 
 from common.koma_preview import (KomaPreviewOptions, MAX_PREVIEW_TIMEOUT_S,
                                  available_cpu_count, default_koma_preview,
@@ -11,9 +11,12 @@ from common.koma_preview import (KomaPreviewOptions, MAX_PREVIEW_TIMEOUT_S,
 
 
 class KomaPreviewDialog(QDialog):
+    HardwareCompile = 2  # distinct from Accepted and Rejected
+    HardwareRun = 3
+
     def __init__(self, summary: str, parent=None, *, snapshot=None):
         super().__init__(parent)
-        self.setWindowTitle('Run KomaMRI simulation')
+        self.setWindowTitle('Run Imported Pulseq')
         self.resize(600, 440)
         layout = QVBoxLayout(self)
         details = QLabel(summary)
@@ -101,6 +104,24 @@ class KomaPreviewDialog(QDialog):
         self.timeout_s.setSuffix(' s')
         form.addRow('Worker timeout', self.timeout_s)
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        self.hardware_button = buttons.addButton('Prepare MaRCoS (offline)', QDialogButtonBox.ActionRole)
+        self.hardware_button.setAutoDefault(False)
+        self.hardware_button.setDefault(False)
+        self.hardware_button.setEnabled(snapshot is not None)
+        self.hardware_button.setToolTip('Compile real legacy client machine code. No connection or scanner output.')
+        self.hardware_button.clicked.connect(lambda: self.done(self.HardwareCompile))
+        from services.acq.marcos_live import live_unavailable_reason
+        reason = live_unavailable_reason() if snapshot is not None else 'No execution snapshot'
+        self.hardware_run_button = buttons.addButton('Run MaRCoS Hardware (raw RX0)', QDialogButtonBox.ActionRole)
+        self.hardware_run_button.setAutoDefault(False)
+        self.hardware_run_button.setDefault(False)
+        self.hardware_run_button.setEnabled(not reason)
+        self.hardware_run_button.setToolTip(reason or 'Queue a site-authorized bench acquisition; no reconstruction.')
+        if reason:
+            unavailable = QLabel('Live MaRCoS unavailable: ' + reason)
+            unavailable.setWordWrap(True)
+            layout.addWidget(unavailable)
+        self.hardware_run_button.clicked.connect(self._confirm_hardware_run)
         self.run_button = buttons.addButton('Run Koma simulation', QDialogButtonBox.AcceptRole)
         self.run_button.setAutoDefault(False)
         self.run_button.setDefault(False)
@@ -110,6 +131,19 @@ class KomaPreviewDialog(QDialog):
         layout.addWidget(buttons)
         if self.model.currentData() == 'oblique_water' and not self.model.model().item(self.model.currentIndex()).isEnabled():
             self.run_button.setEnabled(False)
+
+    def _confirm_hardware_run(self):
+        from services.acq.marcos_live import live_unavailable_reason
+        reason = live_unavailable_reason()
+        if reason:
+            QMessageBox.warning(self, 'Hardware unavailable', reason)
+            return
+        if QMessageBox.question(self, 'Request bench acquisition',
+                'Request execution of this exact Pulseq sequence on the commissioned scanner? '
+                'No patient. The site adapter must independently authorize the exact machine program '
+                'and enforce scanner safety and abort. This is not a simulation.',
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes:
+            self.done(self.HardwareRun)
 
     def _update_offset_range(self):
         axis = self.plane.currentData()

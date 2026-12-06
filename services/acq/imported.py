@@ -15,6 +15,12 @@ log = get_logger()
 def process_imported_task(folder, scan_task, notify):
     """Use the normal acquisition journal and queue, bypass legacy generators."""
     folder = Path(folder)
+    if scan_task.pulseq is not None and scan_task.pulseq.acquisition_mode == 'marcos_compile':
+        from .marcos_queue import process_marcos_compile
+        return process_marcos_compile(folder, scan_task, notify)
+    if scan_task.pulseq is not None and scan_task.pulseq.acquisition_mode == 'marcos_run':
+        from .marcos_live import process_marcos_run
+        return process_marcos_run(folder, scan_task, notify)
     try:
         if (scan_task.pulseq is None or scan_task.pulseq.acquisition_mode not in ('koma_raw_only', 'koma_mrpro')
                 or scan_task.pulseq.status != 'validated_draft'
