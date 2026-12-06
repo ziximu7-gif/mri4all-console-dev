@@ -76,11 +76,17 @@ def execute(package, source, stage, stop, mode, generated=False, source_sha=None
     if generated:
         bridge.require(execution_sha == source_sha and execution_sha != bridge.FID_SHA,
                        'Generated source hash mismatch')
-        # Import only the recipe and official parser before installing the
-        # bundled group paths. This module imports no console hardware client.
-        sys.path.insert(0, str(bridge.CONSOLE))
-        from sequence_backend.t510_fid import lower_bytes, ORIGIN, RF_US, RF_HZ
-        compat = lower_bytes(content)
+        # The console root is needed only for the modern recipe and parser.
+        # Restore the search path BEFORE loading the bundled T510 client:
+        # its namespace package sequences/ would otherwise lose to the
+        # console's regular sequences package, even at a higher path priority.
+        saved_path = sys.path[:]
+        try:
+            sys.path.insert(0, str(bridge.CONSOLE))
+            from sequence_backend.t510_fid import lower_bytes, ORIGIN, RF_US, RF_HZ
+            compat = lower_bytes(content)
+        finally:
+            sys.path[:] = saved_path
         bridge.require(hashlib.sha256(compat).hexdigest() == bridge.GENERATED_LEGACY_SHA,
                        'Unexpected lowered FID')
         input_source = stage/'t510_execution.seq'
