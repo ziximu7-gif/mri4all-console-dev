@@ -1,5 +1,6 @@
 """MRI4ALL's persistent Pulseq template library (offline editing admission)."""
 from pathlib import Path
+from uuid import uuid4
 
 from PyQt5 import uic
 from PyQt5.QtCore import Qt
@@ -8,8 +9,19 @@ from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox, QTreeWidgetItem
 from common.constants import mri4all_paths
 from sequence_backend.library import SequenceLibrary
 from sequence_backend.snapshot import prepare_snapshot
+from sequence_backend import fid_profile as fid
 from .protocol_editor import ProtocolEditor
 from .sequence_worker import LibraryWorker
+
+
+def _columns(record, preset=None):
+    name = preset['name'] if preset is not None else record['name']
+    if fid.is_fid(record):
+        return [name, 'Non-imaging', 'N/A', 'N/A']
+    matrix = ' x '.join(map(str, record['metadata']['recon_matrix']))
+    timing = (preset['validation']['physical_timing_s'] if preset is not None
+              else record['default_materialization']['physical_timing_s'])
+    return [name, matrix, f"{timing['TE']*1000:.3f}", f"{timing['TR']*1000:.3f}"]
 
 
 def show_protocol_browser():
@@ -31,6 +43,7 @@ class ProtocolBrowser(QDialog):
         self.deleteButton.clicked.connect(self.delete_clicked)
         self.editButton.clicked.connect(self.edit_clicked)
         self.insertButton.clicked.connect(self.insert_clicked)
+        self._insert_text = self.insertButton.text()
         self.insertButton.setVisible(snapshot_destination is not None)
         self.closeButton.clicked.connect(self.reject)
         self.treeWidget.currentItemChanged.connect(self._selection_changed)
@@ -51,10 +64,7 @@ class ProtocolBrowser(QDialog):
             for record in records:
                 template_id = record['id']
                 self._records[template_id] = record
-                matrix = ' x '.join(map(str, record['metadata']['recon_matrix']))
-                timing = record['default_materialization']['physical_timing_s']
-                item = QTreeWidgetItem([record['name'], matrix,
-                                        f"{timing['TE']*1000:.3f}", f"{timing['TR']*1000:.3f}"])
+                item = QTreeWidgetItem(_columns(record))
                 item.setData(0, Qt.UserRole, template_id)
                 self.treeWidget.addTopLevelItem(item)
                 if template_id == selected_id:
@@ -62,9 +72,7 @@ class ProtocolBrowser(QDialog):
                 for preset in self.library.list_protocols(template_id):
                     pid = preset['id']
                     self._protocols[(template_id, pid)] = preset
-                    measured = preset['validation']['physical_timing_s']
-                    child = QTreeWidgetItem([preset['name'], matrix,
-                                             f"{measured['TE']*1000:.3f}", f"{measured['TR']*1000:.3f}"])
+                    child = QTreeWidgetItem(_columns(record, preset))
                     child.setData(0, Qt.UserRole, template_id)
                     child.setData(0, Qt.UserRole + 1, pid)
                     item.addChild(child)
@@ -103,9 +111,29 @@ class ProtocolBrowser(QDialog):
         enabled = record is not None and self._worker is None
         self.deleteButton.setEnabled(enabled)
         self.editButton.setEnabled(enabled)
-        self.insertButton.setEnabled(enabled and preset is not None and self.snapshot_destination is not None)
+        is_fid = record is not None and fid.is_fid(record)
+        self.insertButton.setText('Export offline snapshot...' if is_fid else self._insert_text)
+        self.insertButton.setVisible(is_fid or self.snapshot_destination is not None)
+        self.insertButton.setEnabled(enabled and preset is not None
+                                     and (is_fid or self.snapshot_destination is not None))
         if record is None:
             self.details.clear()
+            return
+        if is_fid:
+            report = preset['validation'] if preset is not None else None
+            obs = report['observed_values'] if report is not None else record['default_observed']
+            lines = [record['name'], f"Source: {record['source_name']}",
+                     f"Pulseq: {record['source_format']}", 'Non-imaging rectangular FID',
+                     'No FOV, matrix, or Cartesian grid.', '']
+            if preset is not None:
+                lines += ['Saved protocol: ' + preset['name'], '']
+            lines += fid.observed_lines(obs)
+            lines += ['', 'Not approved for acquisition. Offline snapshot export only.',
+                      'T510/Koma/legacy queue admission is not enabled for this profile.',
+                      f"Template SHA256: {record['id']}"]
+            if report is not None:
+                lines.append(f"Execution SHA256: {report['execution_sha256']}")
+            self.details.setPlainText('\n'.join(lines))
             return
         metadata = record['metadata']
         lines = [record['name'], f"Source: {record['source_name']}",
@@ -195,7 +223,12 @@ class ProtocolBrowser(QDialog):
 
     def insert_clicked(self):
         tid, pid = self.selected_id(), self.selected_protocol_id()
-        if self._worker is not None or not tid or not pid or self.snapshot_destination is None:
+        if self._worker is not None or not tid or not pid:
+            return
+        if fid.is_fid(self._records.get(tid, {})):
+            self._start_fid_export(tid, pid)
+            return
+        if self.snapshot_destination is None:
             return
         self._worker = LibraryWorker(prepare_snapshot, self.library, tid, pid,
                                      self.snapshot_destination, parent=self)
@@ -208,6 +241,31 @@ class ProtocolBrowser(QDialog):
         self.treeWidget.setEnabled(False)
         self.statusLabel.setText('Preparing validated scan snapshot...')
         self._worker.start()
+
+    def _start_fid_export(self, tid, pid):
+        directory = QFileDialog.getExistingDirectory(self, 'Choose parent directory for offline FID snapshot')
+        if not directory:
+            return
+        destination = Path(directory) / ('fid-execution-' + uuid4().hex)
+        self._export_destination = destination
+        self._worker = LibraryWorker(prepare_snapshot, self.library, tid, pid, destination, parent=self)
+        self._worker.succeeded.connect(self._fid_export_succeeded)
+        self._worker.failed.connect(self._insert_failed)
+        self._worker.finished.connect(self._fid_export_finished)
+        for button in (self.importButton, self.refreshButton, self.deleteButton,
+                       self.editButton, self.insertButton, self.closeButton):
+            button.setEnabled(False)
+        self.treeWidget.setEnabled(False)
+        self.statusLabel.setText('Preparing offline FID snapshot...')
+        self._worker.start()
+
+    def _fid_export_succeeded(self, _):
+        self.statusLabel.setText('Exported offline snapshot: ' + str(self._export_destination))
+
+    def _fid_export_finished(self):
+        self._export_destination = None
+        self._import_finished()
+        self.treeWidget.setEnabled(True)
 
     def _insert_succeeded(self, _):
         self.prepared_snapshot = Path(self.snapshot_destination)

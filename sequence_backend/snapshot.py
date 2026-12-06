@@ -9,6 +9,7 @@ import shutil
 import tempfile
 
 from .registry import ImportRejected, read_bytes
+from . import fid_profile as fid
 
 FILES = ('template.seq', 'execution.seq', 'protocol.json',
          'materialization.json', 'validation.json')
@@ -36,6 +37,14 @@ def read_snapshot(directory, *, _allow_planned=True):
                 'Template snapshot hash mismatch')
         require(validation['execution_sha256'] == materialization['execution_sha256'] == eid,
                 'Execution snapshot hash mismatch')
+        if any(record.get('schema_version') == fid.SCHEMA_VERSION or record.get('profile') == fid.PROFILE
+               for record in (protocol, validation, materialization)):
+            require(re.fullmatch(r'[0-9a-f]{32}', protocol['id']) is not None
+                    and isinstance(protocol['name'], str) and protocol['name'].strip(),
+                    'Invalid FID snapshot protocol')
+            result = fid.check_snapshot(directory, protocol, validation, materialization, tid, eid)
+            json.dumps([protocol, validation, materialization], allow_nan=False)
+            return result
         require(protocol['schema_version'] == validation['schema_version'] == 1
                 and re.fullmatch(r'[0-9a-f]{32}', protocol['id']) is not None
                 and isinstance(protocol['name'], str) and protocol['name'].strip()
@@ -79,11 +88,15 @@ def prepare_snapshot(library, template_id, protocol_id, destination):
     protocol = library.get_protocol(template_id, protocol_id)
     with tempfile.TemporaryDirectory(prefix='.snapshot-', dir=destination.parent) as tmp:
         stage = Path(tmp) / 'candidate'
-        library.prepare_execution(template_id, protocol['parameters_s'], stage)
+        value_key = 'parameter_values' if fid.is_fid(protocol) else 'parameters_s'
+        library.prepare_execution(template_id, protocol[value_key], stage)
         (stage / 'execution_candidate.seq').rename(stage / 'execution.seq')
         (stage / 'template.seq').write_bytes(read_bytes(library.template_path(template_id)))
         # Archive the exact parameter preset used, not its old validation cache.
-        record = {key: protocol[key] for key in ('schema_version', 'id', 'template_id', 'name', 'parameters_s')}
+        keys = ('schema_version', 'id', 'template_id', 'name', value_key)
+        if fid.is_fid(protocol):
+            keys += ('profile',)
+        record = {key: protocol[key] for key in keys}
         (stage / 'protocol.json').write_text(json.dumps(record, indent=2, allow_nan=False,
                                                        ensure_ascii=False) + '\n', encoding='utf-8')
         result = read_snapshot(stage)

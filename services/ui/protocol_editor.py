@@ -2,10 +2,11 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from .sequence_worker import LibraryWorker
+from sequence_backend import fid_profile as fid, parameter_schema as typed
 
 
 def _ms(value):
@@ -21,6 +22,10 @@ class ProtocolEditor(QDialog):
         self.template = library.get(template_id)
         existing = library.get_protocol(template_id, protocol_id) if protocol_id else None
         self.parameters = self.template['parameters']
+        self.is_fid = fid.is_fid(self.template)
+        if self.is_fid:
+            self.initial_observed = (existing['validation']['observed_values'] if existing
+                                     else self.template['default_observed'])
         self._worker = None
         self.saved_protocol = None
         self.last_validation = None
@@ -31,40 +36,67 @@ class ProtocolEditor(QDialog):
         title.setTextFormat(Qt.PlainText)
         title.setWordWrap(True)
         layout.addWidget(title)
-        metadata = self.template['metadata']
-        geometry = QLabel('Matrix: ' + ' x '.join(map(str, metadata['recon_matrix']))
-                          + '\nFOV (mm): ' + ' x '.join(f'{v*1000:g}' for v in metadata['recon_fov_m']))
-        layout.addWidget(geometry)
-        note = QLabel('Only Soft Delay timing parameters are editable. Ranges are mathematical '
-                      'limits, not scanner limits. Each request must pass execution validation.')
+        if self.is_fid:
+            self.resize(760, 760)
+            geometry = QLabel('Non-imaging FID: one RF excitation, one ADC window')
+            layout.addWidget(geometry)
+            note = QLabel('Offline profile only. RF start, ADC offsets and unedited padding remain fixed. '
+                          'The gap is measured from RF end to ADC start; changing it adjusts only '
+                          'the last recovery block (or ADC delay). Raster and serialization checks '
+                          'may reject a request. Nominal flip is not calibrated. No scanner authorization.')
+        else:
+            metadata = self.template['metadata']
+            geometry = QLabel('Matrix: ' + ' x '.join(map(str, metadata['recon_matrix']))
+                              + '\nFOV (mm): ' + ' x '.join(f'{v*1000:g}' for v in metadata['recon_fov_m']))
+            layout.addWidget(geometry)
+            note = QLabel('Only Soft Delay timing parameters are editable. Ranges are mathematical '
+                          'limits, not scanner limits. Each request must pass execution validation.')
         note.setWordWrap(True)
         layout.addWidget(note)
 
-        form = QFormLayout()
-        layout.addLayout(form)
+        if self.is_fid:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            form_widget = QWidget()
+            form = QFormLayout(form_widget)
+            scroll.setWidget(form_widget)
+            layout.addWidget(scroll, 2)
+        else:
+            form = QFormLayout()
+            layout.addLayout(form)
         self.name_edit = QLineEdit()
         self.name_edit.setMaxLength(128)
         self.name_edit.setText(existing['name'] if existing else self.template['name'] + ' protocol')
         form.addRow('Protocol name', self.name_edit)
         self.parameter_inputs = {}
-        values = existing['parameters_s'] if existing else {
-            row['hint']: row['default_s'] for row in self.parameters}
+        if self.is_fid:
+            values = existing['parameter_values'] if existing else typed.select_values(self.parameters, {})
+        else:
+            values = existing['parameters_s'] if existing else {
+                row['hint']: row['default_s'] for row in self.parameters}
         for row in self.parameters:
-            if row['unit'] != 's':
-                raise ValueError('Unsupported parameter unit: ' + str(row['unit']))
-            hint = row['hint']
-            field = QLineEdit(_ms(values[hint]))
+            if self.is_fid:
+                hint = row['id']
+                label = f"{row['name']} ({row['display_unit']})"
+                field = QLineEdit(typed.display(row, values[hint]))
+                limits = QLabel(typed.limits_text(row))
+            else:
+                if row['unit'] != 's':
+                    raise ValueError('Unsupported parameter unit: ' + str(row['unit']))
+                hint = row['hint']
+                label = hint + ' (ms)'
+                field = QLineEdit(_ms(values[hint]))
+                maximum = 'unbounded' if row['max_s'] is None else _ms(row['max_s']) + ' ms'
+                limits = QLabel(f"Min {_ms(row['min_s'])} ms; max {maximum}")
             field.setMaxLength(40)
             self.parameter_inputs[hint] = field
-            maximum = 'unbounded' if row['max_s'] is None else _ms(row['max_s']) + ' ms'
-            limits = QLabel(f"Min {_ms(row['min_s'])} ms; max {maximum}")
             limits.setWordWrap(True)
             container = QWidget()
             row_layout = QVBoxLayout(container)
             row_layout.setContentsMargins(0, 0, 0, 0)
             row_layout.addWidget(field)
             row_layout.addWidget(limits)
-            form.addRow(hint + ' (ms)', container)
+            form.addRow(label, container)
             field.textChanged.connect(self._invalidate)
 
         self.result = QPlainTextEdit()
@@ -87,16 +119,32 @@ class ProtocolEditor(QDialog):
 
     def _invalidate(self, *_):
         self.last_validation = None
+        if self.is_fid:
+            self.result.setPlainText('Current request not validated. Last saved or template measurements:\n'
+                                     + '\n'.join(fid.observed_lines(self.initial_observed))
+                                     + '\nNo acquisition authorization.')
+            return
         self.result.setPlainText('Validate the current parameters to see measured timing and duration. '
                                  'Save also revalidates before writing the preset.\n'
                                  'No acquisition authorization.')
 
     def reset_defaults(self):
         for row in self.parameters:
-            self.parameter_inputs[row['hint']].setText(_ms(row['default_s']))
+            if self.is_fid:
+                self.parameter_inputs[row['id']].setText(typed.display(row, row['default']))
+            else:
+                self.parameter_inputs[row['hint']].setText(_ms(row['default_s']))
         self._invalidate()
 
+    def values(self):
+        if self.is_fid:
+            return {row['id']: typed.parse_display(row, self.parameter_inputs[row['id']].text())
+                    for row in self.parameters}
+        return self.values_s()
+
     def values_s(self):
+        if self.is_fid:
+            raise ValueError('FID parameters have mixed canonical units; use values()')
         values = {}
         for hint, field in self.parameter_inputs.items():
             try:
@@ -121,7 +169,7 @@ class ProtocolEditor(QDialog):
             return
         self.last_validation = None
         try:
-            values = self.values_s()
+            values = self.values()
         except ValueError as exc:
             self.result.setPlainText('Rejected: ' + str(exc))
             return
@@ -142,6 +190,13 @@ class ProtocolEditor(QDialog):
     def _validated(self, report):
         self.last_validation = report
         lines = ['Execution validation passed (offline only).', '']
+        if self.is_fid:
+            lines += fid.observed_lines(report['observed_values'])
+            lines += ['', 'Signed file and actual RF/ADC events verified.',
+                      'No spatial encoding; simulation and hardware not checked.',
+                      f"Execution SHA256: {report['execution_sha256']}"]
+            self.result.setPlainText('\n'.join(lines))
+            return
         for hint, value in report['parameters_s'].items():
             actual = report['physical_timing_s'][hint]
             lines.append(f'{hint}: requested {_ms(value)} ms; measured {_ms(actual)} ms')

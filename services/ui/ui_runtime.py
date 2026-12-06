@@ -268,6 +268,9 @@ def create_new_scan(requested_sequence: str, overwrite_name: str = "") -> bool:
 
 def create_new_imported_scan(snapshot_path, overwrite_name: str = "") -> bool:
     snapshot = read_snapshot(snapshot_path)
+    from sequence_backend.fid_profile import PROFILE as FID_PROFILE
+    if snapshot.get('profile') == FID_PROFILE:
+        raise ValueError('FID snapshot is offline only; imported queue backend not enabled')
     return _create_scan(mri4all_defs.IMPORTED_PULSEQ,
                         overwrite_name or snapshot["name"],
                         snapshot["parameters_s"],

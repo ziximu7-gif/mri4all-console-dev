@@ -21,6 +21,7 @@ from uuid import uuid4
 from .registry import ImportRejected, inspect_file, jsonable, read_bytes
 from .soft_delay import describe, materialize, parse_overrides, select_values
 from .trajectory import ORIENTED_PROFILE, audit_file
+from . import fid_profile as fid, parameter_schema as typed
 
 SCHEMA_VERSION = 1
 ENTRY_KIND = "soft_delay_template"
@@ -54,6 +55,8 @@ def validate_execution(path: Path, materialization: dict, template_id: str) -> d
     info = inspect_file(path)
     _require(info['sha256'] == digest and info['format_timing_ok'],
              'Execution format/timing validation failed')
+    if materialization.get('schema_version') == fid.SCHEMA_VERSION or materialization.get('profile') == fid.PROFILE:
+        return fid.validate_execution(path, materialization, template_id)
     recon = info['reconstruction_metadata']
     from .localizer import PROFILE_KEY, PROFILE as LOCALIZER_PROFILE, audit_localizer_execution, localizer_grid_report
     if PROFILE_KEY in info['definitions_as_parsed']:
@@ -123,6 +126,8 @@ def validate_execution(path: Path, materialization: dict, template_id: str) -> d
 
 
 def _parameter_values(template, overrides):
+    if fid.is_fid(template):
+        return typed.select_values(template['parameters'], overrides)
     _require(isinstance(overrides, Mapping), 'Parameters must be a mapping in seconds')
     _require(all(isinstance(value, Real) and not isinstance(value, bool)
                  and math.isfinite(value) for value in overrides.values()),
@@ -164,6 +169,10 @@ class SequenceLibrary:
                  f'Template hash mismatch: {template_id}')
         try:
             record = json.loads(manifest.read_text(encoding='utf-8'))
+            if record.get('schema_version') == fid.SCHEMA_VERSION or record.get('entry_kind') == fid.ENTRY_KIND:
+                fid.check_template(record, source, template_id)
+                json.dumps(record, allow_nan=False)
+                return record
             _require(record['schema_version'] == SCHEMA_VERSION
                      and record['entry_kind'] == ENTRY_KIND
                      and record['id'] == template_id
@@ -202,30 +211,43 @@ class SequenceLibrary:
         with tempfile.TemporaryDirectory(prefix='mri4all-template-') as tmp:
             snapshot = Path(tmp) / 'source.seq'
             snapshot.write_bytes(data)
-            schema = describe(snapshot)
+            schema = fid.describe(snapshot) if fid.candidate(data) else describe(snapshot)
+            is_fid = fid.is_fid(schema)
             _require(schema['source_sha256'] == template_id,
                      'Template description provenance mismatch')
-            _require({p['hint'] for p in schema['parameters']} == {'TE', 'TR'},
-                     'Initial library supports TE and TR only')
+            if not is_fid:
+                _require({p['hint'] for p in schema['parameters']} == {'TE', 'TR'},
+                         'Initial library supports TE and TR only')
             output = Path(tmp) / 'default'
-            result = materialize(snapshot, output, {})
+            result = (fid.materialize if is_fid else materialize)(snapshot, output, {})
             checks = validate_execution(output / 'execution_candidate.seq', result, template_id)
             name = checks['name']
             if not isinstance(name, str) or not name.strip():
                 name = source.stem
-            record = {
-                'schema_version': SCHEMA_VERSION, 'entry_kind': ENTRY_KIND,
-                'id': template_id, 'name': name.strip(), 'source_name': source.name,
-                'source_format': schema['source_format'],
-                'parameters': schema['parameters'], 'range_scope': schema['range_scope'],
-                'metadata': checks['metadata'],
-                'default_materialization': result, 'default_grid': checks['grid'],
-                'verification': {'format_timing': 'passed', 'static_metadata': 'passed',
-                                 'physical_grid': 'passed', 'default_timing': 'passed',
-                                 'simulation': 'not_checked', 'reconstruction': 'not_checked',
-                                 'hardware': 'not_checked'},
-                'status': 'registered_for_editing',
-            }
+            if is_fid:
+                record = {
+                    'schema_version': fid.SCHEMA_VERSION, 'entry_kind': fid.ENTRY_KIND,
+                    'profile': fid.PROFILE, 'id': template_id, 'name': name.strip(),
+                    'source_name': source.name, 'source_format': schema['source_format'],
+                    'parameters': schema['parameters'], 'range_scope': schema['range_scope'],
+                    'default_materialization': result, 'default_observed': result['observed_values'],
+                    'verification': checks['report']['verification'],
+                    'status': 'registered_for_editing',
+                }
+            else:
+                record = {
+                    'schema_version': SCHEMA_VERSION, 'entry_kind': ENTRY_KIND,
+                    'id': template_id, 'name': name.strip(), 'source_name': source.name,
+                    'source_format': schema['source_format'],
+                    'parameters': schema['parameters'], 'range_scope': schema['range_scope'],
+                    'metadata': checks['metadata'],
+                    'default_materialization': result, 'default_grid': checks['grid'],
+                    'verification': {'format_timing': 'passed', 'static_metadata': 'passed',
+                                     'physical_grid': 'passed', 'default_timing': 'passed',
+                                     'simulation': 'not_checked', 'reconstruction': 'not_checked',
+                                     'hardware': 'not_checked'},
+                    'status': 'registered_for_editing',
+                }
         self.root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='.staging-', dir=self.root) as tmp:
             staging = Path(tmp) / 'entry'
@@ -248,36 +270,43 @@ class SequenceLibrary:
         """
         template = self.get(template_id)
         values = _parameter_values(template, overrides)
+        is_fid = fid.is_fid(template)
         output = Path(output).absolute()
         _require(output.parent.is_dir() and not output.exists() and not output.is_symlink(),
                  'Choose a new execution directory under an existing directory')
         with tempfile.TemporaryDirectory(prefix='.execution-stage-', dir=output.parent) as tmp:
             candidate = Path(tmp) / 'candidate'
-            result = materialize(self.template_path(template_id), candidate, values)
-            _require(result['requested_s'] == values, 'Resolved request differs from parameters')
+            compiler = fid.materialize if is_fid else materialize
+            result = compiler(self.template_path(template_id), candidate, values)
+            key = 'requested_values' if is_fid else 'requested_s'
+            _require(result[key] == values, 'Resolved request differs from parameters')
             execution = candidate / 'execution_candidate.seq'
             checks = validate_execution(execution, result, template_id)
             _require(math.isfinite(result['duration_s']) and result['duration_s'] > 0,
                      'Invalid execution duration')
-            report = {
-                'schema_version': 1, 'template_id': template_id,
-                'execution_sha256': result['execution_sha256'],
-                'parameters_s': values, 'physical_timing_s': result['physical_timing_s'],
-                'duration_s': result['duration_s'], 'metadata': checks['metadata'],
-                'grid': checks['grid'], 'status': 'validated_for_editing',
-                'verification': {'format_timing': 'passed', 'static_metadata': 'passed',
-                                 'physical_grid': 'passed', 'requested_timing': 'passed',
-                                 'simulation': 'not_checked', 'reconstruction': 'not_checked',
-                                 'hardware': 'not_checked'},
-            }
-            if 'fov_position' in checks:
-                report['fov_position'] = checks['fov_position']
-            if 'localizer_audit' in checks:
-                report['localizer_audit'] = checks['localizer_audit']
-            from .localizer import PROFILE as LOCALIZER_PROFILE, checked_localizer_validation
-            _require((checked_localizer_validation(report) is not None) ==
-                     (template['default_grid'].get('profile') == LOCALIZER_PROFILE),
-                     'Template and execution profile disagree')
+            if is_fid:
+                report = checks['report']
+                _require(fid.is_fid(report), 'Template and execution profile disagree')
+            else:
+                report = {
+                    'schema_version': 1, 'template_id': template_id,
+                    'execution_sha256': result['execution_sha256'],
+                    'parameters_s': values, 'physical_timing_s': result['physical_timing_s'],
+                    'duration_s': result['duration_s'], 'metadata': checks['metadata'],
+                    'grid': checks['grid'], 'status': 'validated_for_editing',
+                    'verification': {'format_timing': 'passed', 'static_metadata': 'passed',
+                                     'physical_grid': 'passed', 'requested_timing': 'passed',
+                                     'simulation': 'not_checked', 'reconstruction': 'not_checked',
+                                     'hardware': 'not_checked'},
+                }
+                if 'fov_position' in checks:
+                    report['fov_position'] = checks['fov_position']
+                if 'localizer_audit' in checks:
+                    report['localizer_audit'] = checks['localizer_audit']
+                from .localizer import PROFILE as LOCALIZER_PROFILE, checked_localizer_validation
+                _require((checked_localizer_validation(report) is not None) ==
+                         (template['default_grid'].get('profile') == LOCALIZER_PROFILE),
+                         'Template and execution profile disagree')
             (candidate / 'validation.json').write_text(
                 json.dumps(report, indent=2, allow_nan=False, ensure_ascii=False) + '\n',
                 encoding='utf-8')
@@ -309,6 +338,11 @@ class SequenceLibrary:
             record = json.loads(path.read_text(encoding='utf-8'))
             template = self.get(template_id)
             validation = record['validation']
+            if fid.is_fid(template):
+                _require(_protocol_name(record['name']) == record['name'], 'Invalid saved protocol name')
+                fid.check_preset(record, template, protocol_id, self._entry_path(template_id) / 'sequence.seq')
+                json.dumps(record, allow_nan=False)
+                return record
             _require(record['schema_version'] == 1 and record['template_id'] == template_id
                      and record['id'] == protocol_id and record['status'] == 'saved_for_editing'
                      and _protocol_name(record['name']) == record['name']
@@ -360,11 +394,19 @@ class SequenceLibrary:
         validation = self.preview(template_id, overrides)
         identifier = protocol_id if protocol_id is not None else uuid4().hex
         path = self._protocol_path(template_id, identifier)
-        record = {
-            'schema_version': 1, 'id': identifier, 'template_id': template_id,
-            'name': name, 'parameters_s': validation['parameters_s'],
-            'validation': validation, 'status': 'saved_for_editing',
-        }
+        if fid.is_fid(validation):
+            record = {
+                'schema_version': fid.SCHEMA_VERSION, 'profile': fid.PROFILE,
+                'id': identifier, 'template_id': template_id, 'name': name,
+                'parameter_values': validation['parameter_values'],
+                'validation': validation, 'status': 'saved_for_editing',
+            }
+        else:
+            record = {
+                'schema_version': 1, 'id': identifier, 'template_id': template_id,
+                'name': name, 'parameters_s': validation['parameters_s'],
+                'validation': validation, 'status': 'saved_for_editing',
+            }
         path.parent.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='.preset-stage-', dir=path.parent) as tmp:
             staging = Path(tmp) / 'record.json'
@@ -400,7 +442,7 @@ def main(argv=None):
     for command in ('preview', 'prepare-execution', 'save-protocol'):
         action = sub.add_parser(command)
         action.add_argument('id')
-        action.add_argument('--set', action='append', default=[], metavar='HINT=SECONDS')
+        action.add_argument('--set', action='append', default=[], metavar='ID=VALUE', help='Canonical units from template schema (TE/TR in seconds)')
         if command == 'prepare-execution':
             action.add_argument('--output-dir', type=Path, required=True)
         elif command == 'save-protocol':

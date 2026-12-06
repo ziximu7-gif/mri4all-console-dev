@@ -20,6 +20,7 @@ from common.types import (
     SystemInformation,
 )
 from sequence_backend.snapshot import copy_snapshot, read_snapshot
+from sequence_backend.fid_profile import PROFILE as FID_PROFILE
 
 
 def create_task(
@@ -70,6 +71,8 @@ def create_task(
                 (stage / subfolder).mkdir()
             if imported:
                 snapshot = copy_snapshot(pulseq_snapshot, stage / mri4all_taskdata.SEQ)
+                if snapshot.get('profile') == FID_PROFILE:
+                    raise ValueError('FID snapshot is offline only; imported queue backend not enabled')
                 if snapshot["parameters_s"] != scan_task.parameters:
                     raise ValueError("Scan parameters differ from execution snapshot")
                 scan_task.pulseq = PulseqTaskInfo(
@@ -93,6 +96,8 @@ def read_imported_snapshot(folder, scan_task: ScanTask):
     if scan_task is None or scan_task.sequence != mri4all_defs.IMPORTED_PULSEQ or scan_task.pulseq is None:
         raise ValueError("Not an imported Pulseq task")
     snapshot = read_snapshot(Path(folder) / mri4all_taskdata.SEQ)
+    if snapshot.get('profile') == FID_PROFILE:
+        raise ValueError('FID snapshot is offline only; imported queue backend not enabled')
     for key in ("template_id", "protocol_id", "execution_sha256"):
         if snapshot[key] != getattr(scan_task.pulseq, key):
             raise ValueError(f"Scan task snapshot {key} mismatch")
