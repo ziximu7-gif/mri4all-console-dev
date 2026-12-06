@@ -1,0 +1,57 @@
+# Hahn timing: RF centers 106 and 4106 us; expected echo center 8106 us.
+# Low-drive bench amplitude. Actual 90x/180y requires calibrated nutation of
+# 20833.33 Hz during the 12/24 us pulses; this file requests only 312.5 Hz.
+[VERSION]
+major 1
+minor 3
+revision 0
+
+[DEFINITIONS]
+Name T510_HahnEcho
+tx_t 1
+tx_warmup 2
+
+[BLOCKS]
+1 0 1 0 0 0 0 0
+2 1 0 0 0 0 0 0
+3 0 2 0 0 0 0 0
+4 2 0 0 0 0 0 0
+5 0 0 0 0 0 1 0
+
+[RF]
+1 312.5 1 2 100 0 0
+2 312.5 3 4 100 0 1.5707963267948966
+
+[ADC]
+1 512 7812.5 0 0 0
+
+[DELAYS]
+1 3882
+2 1988
+
+[SHAPES]
+shape_id 1
+num_samples 12
+1
+0
+0
+9
+
+shape_id 2
+num_samples 12
+0
+0
+10
+
+shape_id 3
+num_samples 24
+1
+0
+0
+21
+
+shape_id 4
+num_samples 24
+0
+0
+22

@@ -1,0 +1,119 @@
+# T510 Cartesian projection GRE. 8 ky lines, 8 increasing kx samples.
+# Nonselective RF. Nominal FOV assumes calibrated Hz/m and ADC timing.
+# 10 us held gradient samples; read gradient continues for spoiling.
+[VERSION]
+major 1
+minor 3
+revision 0
+
+[DEFINITIONS]
+Name CartesianProjectionGRE
+Nx 8
+Ny 8
+FOVm 0.24
+tx_t 1
+grad_t 10
+tx_warmup 0
+
+[BLOCKS]
+1 1 0 0 0 0 0 0
+2 2 1 0 0 0 0 0
+3 3 0 0 3 0 0 0
+4 3 0 1 0 0 0 0
+5 4 0 2 0 0 1 0
+6 2 1 0 0 0 0 0
+7 3 0 0 4 0 0 0
+8 3 0 1 0 0 0 0
+9 4 0 2 0 0 1 0
+10 2 1 0 0 0 0 0
+11 3 0 0 5 0 0 0
+12 3 0 1 0 0 0 0
+13 4 0 2 0 0 1 0
+14 2 1 0 0 0 0 0
+15 3 0 0 6 0 0 0
+16 3 0 1 0 0 0 0
+17 4 0 2 0 0 1 0
+18 2 1 0 0 0 0 0
+19 3 0 0 0 0 0 0
+20 3 0 1 0 0 0 0
+21 4 0 2 0 0 1 0
+22 2 1 0 0 0 0 0
+23 3 0 0 8 0 0 0
+24 3 0 1 0 0 0 0
+25 4 0 2 0 0 1 0
+26 2 1 0 0 0 0 0
+27 3 0 0 9 0 0 0
+28 3 0 1 0 0 0 0
+29 4 0 2 0 0 1 0
+30 2 1 0 0 0 0 0
+31 3 0 0 10 0 0 0
+32 3 0 1 0 0 0 0
+33 4 0 2 0 0 1 0
+
+[RF]
+1 250 1 2 10 0 0
+
+[GRADIENTS]
+1 -359375 3 0
+2 333333.333333 4 0
+3 -208333.333333 3 0
+4 -156250 3 0
+5 -104166.666667 3 0
+6 -52083.3333333 3 0
+8 52083.3333333 3 0
+9 104166.666667 3 0
+10 156250 3 0
+
+[ADC]
+1 8 12500 50 0 0
+
+[DELAYS]
+1 50
+2 40
+3 140
+4 360
+
+[SHAPES]
+
+shape_id 1
+num_samples 20
+1
+0
+0
+17
+
+shape_id 2
+num_samples 20
+0
+0
+18
+
+shape_id 3
+num_samples 12
+0.125
+0.25
+0.25
+1
+0.125
+0
+0
+1
+-0.125
+-0.25
+-0.25
+1
+
+shape_id 4
+num_samples 34
+0.125
+0.25
+0.25
+1
+0.125
+0
+0
+23
+-0.125
+-0.25
+-0.25
+1

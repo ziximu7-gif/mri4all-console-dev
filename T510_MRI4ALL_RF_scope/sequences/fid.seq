@@ -1,0 +1,39 @@
+# T510 nonselective FID: one rectangular RF pulse, ringdown interval, one readout.
+# RF amplitude in Hz of nutation. Achieved flip depends on system calibration.
+[VERSION]
+major 1
+minor 3
+revision 0
+
+[DEFINITIONS]
+Name T510_FID
+tx_t 1
+tx_warmup 2
+
+[BLOCKS]
+1 0 1 0 0 0 0 0
+2 1 0 0 0 0 0 0
+3 0 0 0 0 0 1 0
+
+[RF]
+1 312.5 1 2 100 0 0
+
+[ADC]
+1 512 15625 0 0 0
+
+[DELAYS]
+1 150
+
+[SHAPES]
+shape_id 1
+num_samples 20
+1
+0
+0
+17
+
+shape_id 2
+num_samples 20
+0
+0
+18
