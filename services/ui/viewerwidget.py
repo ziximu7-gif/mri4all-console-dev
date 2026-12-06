@@ -498,6 +498,24 @@ class ViewerWidget(QWidget):
             ),
         )
 
+        self._draw_fov_geometry_overlay(scan_geometry)
+
+    def show_imported_planning_geometry(self, scan_geometry):
+        """Draw an absolute physical prescription over an acquired native plane.
+
+        No ROI or legacy normalized planning state is attached. The editor
+        supplies the verified ScanGeometry; image coordinates are determined
+        exclusively by the actual ImagePlaneGeometry.
+        """
+        if (self.planning_state is not None or self.planning_mode != "none"
+                or self.planning_editable or self.planning_image_plane is None
+                or self.planning_image_array is None
+                or not isinstance(self.widget, pg.ImageView)):
+            raise ValueError("Native planning preview requires a read-only Localizer plane")
+        self._clear_fov_geometry_overlay()
+        self._draw_fov_geometry_overlay(scan_geometry)
+
+    def _draw_fov_geometry_overlay(self, scan_geometry):
         view = self.widget.getView()
 
         # -------------------------------------------------

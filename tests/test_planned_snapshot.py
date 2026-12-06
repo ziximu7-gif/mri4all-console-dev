@@ -289,8 +289,16 @@ def test_pulseq_real_planned_snapshot(completed,tmp_path,monkeypatch,rotated):
     # Second commit uses the ORIGINAL template, not the last rotated output.
     moved=planning.update_plan(reopened,reopened['source'],reference,
         center_m=target_frame@np.array([.003,-.002,.005]),frame=target_frame)
-    rev2=commit.draft_revision(folder,exam_id='exam')
-    second=commit.commit_plan(folder,moved,exam_id='exam',expected_revision=rev2)
+    # Also exercise the actual GUI controller against the real pinned compiler.
+    # No Qt/OpenGL or Julia is needed for this controller integration.
+    from services.ui.pulseq_planning import PlanningSession
+    session=PlanningSession.open(folder,exam_id='exam',scan_id='imaging-draft')
+    assert session.plan==reopened
+    session.update_pose(center_m=moved['target']['center_scanner_m'],
+                        frame=moved['target']['logical_to_scanner'])
+    assert session.plan==moved
+    second=session.commit()
+    assert session.state=='committed'
     saved=task.read_task(folder)
     assert second['execution_sha256']!=committed['execution_sha256']
     assert saved.id=='imaging-draft' and saved.parameters==values

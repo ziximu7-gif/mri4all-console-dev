@@ -494,6 +494,9 @@ class Planning3DWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._imported_planning_geometry = None
+        self._imported_drag_enabled = False
+        self._fov_move_positions_scanner_m = {}
 
         layout = QVBoxLayout(self)
 
@@ -2206,6 +2209,8 @@ class Planning3DWidget(QWidget):
 
 
     def set_planning_editable(self, editable):
+        if editable and self._imported_planning_geometry is not None:
+            raise ValueError("Native physical preview does not use legacy editable handles")
         self.planning_editable = bool(editable)
 
         self.fov_reset_button.setEnabled(self.planning_editable)
@@ -2388,6 +2393,9 @@ class Planning3DWidget(QWidget):
         The PlanningState object is shared; this widget does
         not copy it.
         """
+        self._imported_planning_geometry = None
+        self._imported_drag_enabled = False
+        self._fov_move_positions_scanner_m = {}
         self._clear_other_region_items()
         self.planning_scene = None
         self.region_combo.hide()
@@ -2442,6 +2450,9 @@ class Planning3DWidget(QWidget):
     def clear_planning_context(
         self,
     ):
+        self._imported_planning_geometry = None
+        self._imported_drag_enabled = False
+        self._fov_move_positions_scanner_m = {}
         self._clear_other_region_items()
         self.planning_scene = None
         self.region_combo.hide()
@@ -3085,6 +3096,89 @@ class Planning3DWidget(QWidget):
     # Dynamic FOV
     # =====================================================
 
+    def show_imported_planning_geometry(self, scan_geometry):
+        """Render exact physical ScanGeometry without Euler/Box3D conversion."""
+        if (self.planning_state is not None or self.planning_editable
+                or self.reference_fov_m is None or len(self.localizer_image_items) != 3):
+            raise ValueError("Native planning preview requires three read-only Localizer images")
+        self._imported_planning_geometry = scan_geometry
+        self.refresh_planning_geometry()
+
+    def set_imported_drag_enabled(self, enabled):
+        """Show native move/corner handles without enabling legacy Box3D edits."""
+        enabled = bool(enabled)
+        if enabled and (self._imported_planning_geometry is None
+                        or self.planning_state is not None or self.planning_editable):
+            raise ValueError("Native drag requires an isolated physical preview")
+        self._imported_drag_enabled = enabled
+        if self._imported_planning_geometry is None:
+            return
+        if enabled:
+            self.refresh_planning_geometry()
+        else:
+            self._hide_imported_drag_handles()
+
+    def _hide_imported_drag_handles(self):
+        for group in (self.fov_corner_handle_items, self.fov_face_handle_items,
+                      self.fov_move_handle_items, self.fov_move_axis_items):
+            for item in group.values():
+                item.hide()
+        self.fov_corner_positions_scanner_m = None
+        self.fov_face_handle_positions_scanner_m = {}
+        self._fov_move_positions_scanner_m = {}
+
+    def _draw_fov_wireframe(self, scan_geometry):
+        edges = (
+            scan_geometry_box_edges_scanner_m(
+                scan_geometry
+            )
+        )
+
+        # GLLinePlotItem mode="lines":
+        #
+        #   p0,p1 = edge 0
+        #   p2,p3 = edge 1
+        #   ...
+        #
+        # Shape becomes:
+        #   (24, 3)
+        edge_points = (
+            edges.reshape(
+                -1,
+                3,
+            )
+        )
+
+        self.fov_wireframe_ghost_item.setData(
+            pos=edge_points,
+            color=(
+                1.0,
+                1.0,
+                0.0,
+                0.22,
+            ),
+            width=2,
+            antialias=True,
+            mode="lines",
+        )
+
+        self.fov_wireframe_ghost_item.show()
+
+        self.fov_wireframe_item.setData(
+            pos=edge_points,
+            color=(
+                1.0,
+                1.0,
+                0.0,
+                1.0,
+            ),
+            width=3,
+            antialias=True,
+            mode="lines",
+        )
+
+        self.fov_wireframe_item.show()
+
     def refresh_planning_geometry(
         self,
     ):
@@ -3094,6 +3188,13 @@ class Planning3DWidget(QWidget):
 
         No geometry is inferred from any 2D ROI.
         """
+        if self._imported_planning_geometry is not None:
+            self._draw_fov_wireframe(self._imported_planning_geometry)
+            if getattr(self, "_imported_drag_enabled", False):
+                self._draw_fov_handles(self._imported_planning_geometry, native=True)
+            else:
+                self._hide_imported_drag_handles()
+            return
 
         if (
             self.planning_state is None
@@ -3174,57 +3275,11 @@ class Planning3DWidget(QWidget):
             self.planning_state.fov_box
         )
 
-        edges = (
-            scan_geometry_box_edges_scanner_m(
-                scan_geometry
-            )
-        )
+        self._draw_fov_wireframe(scan_geometry)
 
-        # GLLinePlotItem mode="lines":
-        #
-        #   p0,p1 = edge 0
-        #   p2,p3 = edge 1
-        #   ...
-        #
-        # Shape becomes:
-        #   (24, 3)
-        edge_points = (
-            edges.reshape(
-                -1,
-                3,
-            )
-        )
+        self._draw_fov_handles(scan_geometry)
 
-        self.fov_wireframe_ghost_item.setData(
-            pos=edge_points,
-            color=(
-                1.0,
-                1.0,
-                0.0,
-                0.22,
-            ),
-            width=2,
-            antialias=True,
-            mode="lines",
-        )
-
-        self.fov_wireframe_ghost_item.show()
-
-        self.fov_wireframe_item.setData(
-            pos=edge_points,
-            color=(
-                1.0,
-                1.0,
-                0.0,
-                1.0,
-            ),
-            width=3,
-            antialias=True,
-            mode="lines",
-        )
-
-        self.fov_wireframe_item.show()
-
+    def _draw_fov_handles(self, scan_geometry, *, native=False):
         # Same canonical geometry, second representation:
         # the eight handles are the FOV corners used later
         # for direct 3D interaction.
@@ -3284,101 +3339,107 @@ class Planning3DWidget(QWidget):
             dtype=float,
         )
 
-        for (
-            handle_id,
-            axis_index,
-            sign,
-        ) in self.FOV_FACE_HANDLE_SPECS:
+        if native:
+            # Never render (or hit-test) face resize handles in native mode.
+            self.fov_face_handle_positions_scanner_m = {}
+            for item in self.fov_face_handle_items.values():
+                item.hide()
+        else:
+            for (
+                handle_id,
+                axis_index,
+                sign,
+            ) in self.FOV_FACE_HANDLE_SPECS:
 
-            local_axis_scanner = (
-                rotation[
+                local_axis_scanner = (
+                    rotation[
+                        :,
+                        axis_index,
+                    ]
+                )
+
+                face_position = (
+                    center
+                    + float(sign)
+                    * 0.5
+                    * sizes[
+                        axis_index
+                    ]
+                    * local_axis_scanner
+                )
+
+                self.fov_face_handle_positions_scanner_m[
+                    handle_id
+                ] = (
+                    face_position.copy()
+                )
+
+                tangent_indices = [
+                    index
+                    for index in range(3)
+                    if index != axis_index
+                ]
+
+                tangent_u = rotation[
                     :,
-                    axis_index,
+                    tangent_indices[0],
                 ]
-            )
 
-            face_position = (
-                center
-                + float(sign)
-                * 0.5
-                * sizes[
-                    axis_index
+                tangent_v = rotation[
+                    :,
+                    tangent_indices[1],
                 ]
-                * local_axis_scanner
-            )
 
-            self.fov_face_handle_positions_scanner_m[
-                handle_id
-            ] = (
-                face_position.copy()
-            )
+                half_size_m = 0.005
 
-            tangent_indices = [
-                index
-                for index in range(3)
-                if index != axis_index
-            ]
+                vertices = np.asarray(
+                    [
+                        face_position
+                        - half_size_m * tangent_u
+                        - half_size_m * tangent_v,
 
-            tangent_u = rotation[
-                :,
-                tangent_indices[0],
-            ]
+                        face_position
+                        + half_size_m * tangent_u
+                        - half_size_m * tangent_v,
 
-            tangent_v = rotation[
-                :,
-                tangent_indices[1],
-            ]
+                        face_position
+                        + half_size_m * tangent_u
+                        + half_size_m * tangent_v,
 
-            half_size_m = 0.005
+                        face_position
+                        - half_size_m * tangent_u
+                        + half_size_m * tangent_v,
+                    ],
+                    dtype=float,
+                )
 
-            vertices = np.asarray(
-                [
-                    face_position
-                    - half_size_m * tangent_u
-                    - half_size_m * tangent_v,
+                faces = np.asarray(
+                    [
+                        [0, 1, 2],
+                        [0, 2, 3],
+                    ],
+                    dtype=int,
+                )
 
-                    face_position
-                    + half_size_m * tangent_u
-                    - half_size_m * tangent_v,
+                self.fov_face_handle_items[
+                    handle_id
+                ].setMeshData(
+                    vertexes=vertices,
+                    faces=faces,
+                    color=(
+                        1.0,
+                        0.75,
+                        0.0,
+                        1.0,
+                    ),
+                    smooth=False,
+                    computeNormals=False,
+                    drawEdges=True,
+                )
 
-                    face_position
-                    + half_size_m * tangent_u
-                    + half_size_m * tangent_v,
-
-                    face_position
-                    - half_size_m * tangent_u
-                    + half_size_m * tangent_v,
-                ],
-                dtype=float,
-            )
-
-            faces = np.asarray(
-                [
-                    [0, 1, 2],
-                    [0, 2, 3],
-                ],
-                dtype=int,
-            )
-
-            self.fov_face_handle_items[
-                handle_id
-            ].setMeshData(
-                vertexes=vertices,
-                faces=faces,
-                color=(
-                    1.0,
-                    0.75,
-                    0.0,
-                    1.0,
-                ),
-                smooth=False,
-                computeNormals=False,
-                drawEdges=True,
-            )
-
-            self.fov_face_handle_items[
-                handle_id
-            ].show()
+                self.fov_face_handle_items[
+                    handle_id
+                ].show()
 
         move_handle_length_m = max(
             0.025,
@@ -3390,6 +3451,7 @@ class Planning3DWidget(QWidget):
             ),
         )
 
+        self._fov_move_positions_scanner_m = {}
         for (
             handle_id,
             scanner_axis,
@@ -3407,6 +3469,7 @@ class Planning3DWidget(QWidget):
                 * move_handle_length_m
             )
 
+            self._fov_move_positions_scanner_m[handle_id] = endpoint.copy()
             self.fov_move_axis_items[
                 handle_id
             ].setData(
@@ -3472,7 +3535,7 @@ class Planning3DWidget(QWidget):
 
         # Keep the Box visible, but do not allow
         # direct manipulation in read-only mode.
-        if not self.planning_editable:
+        if not self.planning_editable and not native:
             for group in (
                 self.fov_corner_handle_items,
                 self.fov_face_handle_items,

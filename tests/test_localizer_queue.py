@@ -327,7 +327,7 @@ def test_library_browser_role(registered):
 
 
 @pytest.mark.skipif(os.environ.get('MRI4ALL_TEST_KOMA')!='1',reason='Enable MRI4ALL_TEST_KOMA=1 for the real Localizer queue')
-def test_real_localizer_queue(registered,tmp_path,monkeypatch):
+def test_real_localizer_queue(registered, tmp_path, monkeypatch, *, _phase4_planned_probe=None):
     import ismrmrd
     from common import task,queue
     from common.constants import mri4all_paths
@@ -346,7 +346,7 @@ def test_real_localizer_queue(registered,tmp_path,monkeypatch):
     assert queue.get_scan_ready_for_acq()==name
     assert queue.move_task(str(folder),mri4all_paths.DATA_ACQ)
     folder=Path(mri4all_paths.DATA_ACQ)/name
-    assert imported.process_imported_task(folder,task.read_task(folder),lambda text:None)
+    assert _phase4_planned_invoke(_phase4_planned_probe, 'acq', imported.process_imported_task, folder, task.read_task(folder), lambda text: None)
     folder=Path(mri4all_paths.DATA_QUEUE_RECON)/name
     acquired=task.read_task(folder); assert acquired.pulseq.status=='acquired_pending_recon'
     raw=folder/'rawdata'; acquisition=json.loads((raw/'acquisition.json').read_text())
@@ -355,7 +355,7 @@ def test_real_localizer_queue(registered,tmp_path,monkeypatch):
     with ismrmrd.File(str(raw/'acquisition.mrd'),'r') as f: rows=list(f['dataset'].acquisitions)
     assert queue.get_scan_ready_for_recon()==name and queue.move_task(str(folder),mri4all_paths.DATA_RECON)
     folder=Path(mri4all_paths.DATA_RECON)/name
-    assert process_imported_reconstruction(folder,task.read_task(folder))
+    assert _phase4_planned_invoke(_phase4_planned_probe, 'recon', process_imported_reconstruction, folder, task.read_task(folder))
     folder=Path(mri4all_paths.DATA_COMPLETE)/name
     result=task.read_task(folder); assert result.pulseq.status=='reconstructed' and result.pulseq.koma_preview==options
     assert result.processing.recon_mode=='mrpro_pulseq_localizer'
@@ -400,3 +400,29 @@ def test_real_localizer_queue(registered,tmp_path,monkeypatch):
     assert before=={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (folder/'seq').iterdir()}
     print('COMPLETE LOCALIZER TASK:',folder)
     print('TEST LOCALIZER TEMPLATE:',registered[-1])
+
+
+# Phase 4.3e4b3c: opt-in real Localizer + two committed imaging tasks.
+# The old test still runs unchanged when the optional probe is absent.
+import os as _phase4_planned_os
+import pytest as _phase4_planned_pytest
+from pulseq_planned_e2e_support import invoke as _phase4_planned_invoke
+
+
+@_phase4_planned_pytest.mark.skipif(
+    _phase4_planned_os.environ.get('MRI4ALL_REAL_PLANNED_QUEUE') != '1',
+    reason='Set MRI4ALL_REAL_PLANNED_QUEUE=1 for the real three-worker integration')
+def test_real_planned_queue(registered, tmp_path, monkeypatch):
+    from pulseq_planned_e2e_support import LocalizerProbe, capture_queue_paths, run_planned_queue
+    probe = LocalizerProbe(tmp_path)
+    # Let the established real Localizer test own its original setup and checks.
+    # Undo its spies/doubles before the two real imaging tasks. Only the test
+    # DATA_* roots are explicitly rebound by the new test support module.
+    with monkeypatch.context() as bootstrap:
+        bootstrap.setenv('MRI4ALL_TEST_KOMA', '1')
+        try:
+            test_real_localizer_queue(registered=registered, tmp_path=tmp_path, monkeypatch=bootstrap, _phase4_planned_probe=probe)
+        except _phase4_planned_pytest.skip.Exception as exc:
+            _phase4_planned_pytest.fail('Required real Localizer bootstrap was skipped: '+str(exc))
+        paths, reference = capture_queue_paths(probe)
+    run_planned_queue(probe, paths, reference, monkeypatch)

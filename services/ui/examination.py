@@ -1144,9 +1144,24 @@ class ExaminationWindow(QMainWindow):
                     f"TE: {timing['TE'] * 1000:g} ms\nTR: {timing['TR'] * 1000:g} ms\n"
                     f"Sequence duration: {report['duration_s']:g} s\n\n"
                     f"Execution: {Path(scan_path) / mri4all_taskdata.SEQ / 'execution.seq'}\n"
-                    "The sequence snapshot is immutable.\n"
+                    "The execution is fixed once scheduled.\n"
                 )
                 if scan_entry.state == mri4all_states.CREATED:
+                    from services.ui.pulseq_planning import can_offer_planning
+                    if can_offer_planning(snapshot):
+                        from services.ui.pulseq_planning_dialog import (
+                            choose_imported_action, edit_imported_plan,
+                        )
+                        action = choose_imported_action(self, text)
+                        if action == "plan":
+                            if edit_imported_plan(self, scan_path,
+                                    exam_id=ui_runtime.exam_information.id,
+                                    scan_id=scan_task.id):
+                                self.sync_queue_widget(False)
+                                self.set_status_message("Pulseq FOV committed; scan not queued")
+                            return
+                        if action != "run":
+                            return
                     from services.ui.koma_preview_dialog import KomaPreviewDialog
                     dialog = KomaPreviewDialog(text, self, snapshot=snapshot)
                     if dialog.exec_() == QDialog.Accepted:
