@@ -1,9 +1,10 @@
-# Phase 4.3e4c1b1: versioned size plan and composed offline compiler
+# Size-aware selective 2D Pulseq planning (c1b1 through c1b2 unified)
 
-Prerequisite: c1a_fix2 and its 89 VM tests. Keep all existing v1 rigid Plan,
-Snapshot, receipt, task, queue admission, service, UI and reconstruction code
-unchanged. This is the preparation half of c1b; it does not yet admit size
-changes to Atomic Commit. No hardware authorization.
+Prerequisite: c1b1_fix1. This patch replaces the unpublished-to-VM c1b2
+proposal, not an update to it. Reuse the existing compiler, snapshot and
+commit entry points. No second persistence module, no additional transaction,
+and no additional permanent intermediate sequence files. Existing v1 records
+remain compatible. No hardware authorization.
 
 ## API and provenance
 
@@ -11,9 +12,9 @@ changes to Atomic Commit. No hardware authorization.
 
 - `open_size_plan(folder, *, exam_id, reference_scan_id=None)` returns the
   opaque existing draft revision, a v2 plan, and a validated reference. It
-  reads the original archived snapshot when the draft is already rigid-planned,
-  retains its existing bound reference and target pose, and starts with its
-  original read/phase FOV. No `EDITING`/`LOCK` or other task writes.
+  reads the original archived snapshot for a planned draft, retains its bound
+  reference and target pose, and restores committed v2 sizes (or original
+  read/phase FOV for v1). No `EDITING`/`LOCK` or other task writes.
 - `create_size_plan(rigid_plan, source, reference, *, target_read_phase_m,
   center_m=None, frame=None)` and `update_size_plan(...)` keep the source and
   reference records unchanged. v2 has exactly three target fields:
@@ -32,7 +33,8 @@ changes to Atomic Commit. No hardware authorization.
   rigid derivation, and a v2 report. No files are published. Caller must
   explicitly supply c1a `GradientLimits` (offline vector limits, not T510
   specs). The result carries source -> scaled -> positioned byte SHA256s;
-  it is not a valid queue snapshot. Existing `commit_plan` rejects v2.
+  it is not a valid queue snapshot. The common compiler adapter verifies the
+  returned bytes before passing the preview to the shared snapshot builder.
 
 ## Numerical pipeline
 
@@ -86,12 +88,60 @@ resize + translation, resize + oblique rotation, re-open a genuinely committed
 rigid task from the original archive, and rejected stale/limit/v1-commit
 requests without modifying the task. They do not launch Koma or write MRD.
 
-Next c1b2: integrate the versioned plan and intermediate byte proof into the
-existing `planned_snapshot.py` linkage and same-task atomic commit. Verify
-both v1 and v2 provenance/receipts, stale revisions, source archives, explicit
-limits, fail-closed scheduling and re-edit. Then c1c: enable GUI resize and
-perform actual Koma/MRD/MRpro end-to-end verification. Do not remove the
-existing v1 admission gate or treat this preview as a committed ScanTask.
+## Shared persistence and commit API (c1b2 unified)
+
+```python
+from common.planned_task import commit_plan
+from sequence_backend.size_planning import open_size_plan, update_size_plan
+from sequence_backend.inplane_scaling import GradientLimits
+
+revision, plan, ref = open_size_plan(folder, exam_id=exam_id)
+plan = update_size_plan(plan, plan['source'], ref, target_read_phase_m=[0.075, 0.035])
+# limits: explicit offline policy, NOT T510 hardware qualification
+assert isinstance(limits, GradientLimits)
+committed = commit_plan(folder, plan, exam_id=exam_id,
+                        expected_revision=revision, limits=limits)
+```
+
+The existing `planned_execution.compile_plan` accepts a v2 plan with an
+explicit revision and GradientLimits, and adapts the already-tested size/pose
+compiler to the same five-file preview contract as v1. The existing
+`planned_snapshot.prepare_planned_snapshot` owns archive creation, final
+physical validation and both linkage profiles. The existing `commit_plan`
+owns the same revision, reference, LOCK and renameat2 checks. No alternative
+commit function. No PREPARED marker until the existing scheduler is called.
+A prepared copy without the same-task receipt cannot schedule. A committed
+v2 draft must be reopened through the size-aware adapter; the old rigid
+editor rejects it until c1c connects the GUI.
+
+Both snapshot versions retain the same 11 files: the five active inputs,
+`planning_source/` with the original five inputs, and
+`planning_derivation.json`. The latter contains the v2 scale/pose/composition
+reports and intermediate SHA256s. Intermediate bytes are verified at compilation
+and discarded, not archived. The committed receipt covers exactly these 11
+files. Reading a snapshot validates bytes and report linkage, not fresh MRI
+physics, and cannot re-read discarded intermediate sequences. A new compilation
+uses the original archive. This is reproducibility by re-compilation, not a
+promise of byte-identical output across tool versions. The old (not applied)
+13-file c1b2 proposal is not a supported on-disk format for this patch.
+
+```bash
+uv run --locked pytest -vs -x --tb=short tests/test_size_snapshot.py
+uv run --locked pytest -vs -x --tb=short tests/test_size_snapshot_real.py
+QT_QPA_PLATFORM=offscreen uv run --locked pytest -vs -x --tb=short tests/test_planned_snapshot.py tests/test_planned_task.py tests/test_size_planning_real.py
+```
+
+Expected: 53 independent transaction tests; 2 real size commit/reopen/schedule
+cases; prior 49 + 46 + 4 regressions. Independent transaction tests explicitly
+use physics/reference doubles and real local filesystem transactions. Actual
+VM dependencies and integration must be tested separately. No GUI resize,
+Koma acquisition, real dispatcher or hardware test in this patch.
+
+Next c1c: reuse the existing PlanningSession and dialog/viewers; expose a
+size-capable adapter and reuse the legacy resize interactions when their
+coordinate contract permits. Do not create another planning dialog. Preserve
+physical coordinates and single-source geometry, validate using the current
+compiler, and run Koma/MRD/MRpro end-to-end before expanding slice thickness.
 
 ## c1b1_fix1: numeric definition writer stability
 

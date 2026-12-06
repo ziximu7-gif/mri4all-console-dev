@@ -114,6 +114,7 @@ def initial_plan(folder, *, queue_root, completed_root, exam_id, reference_scan_
     if _original_seqdir(folder) != Path(folder)/'seq':
         active = read_snapshot(Path(folder)/'seq')
         prior = active['validation']['planning']['plan']
+        require(prior['schema_version']==1, 'Size-aware draft requires a size-aware planning editor')
         if reference_scan_id is None:
             reference = planning.resolve_bound_reference(prior['reference'],completed_root,exam_id)
             planning.validate_plan(prior,source,reference)
@@ -138,12 +139,61 @@ def _check_output(output, queue_root, completed_root):
     return resolved
 
 
-def compile_plan(folder, plan, output, *, queue_root, completed_root, exam_id):
+def _compile_size_preview(folder, plan, output, *, queue_root, completed_root, exam_id, expected_revision, limits):
+    """Adapt the verified composed compiler to the existing preview directory API."""
+    from common.constants import mri4all_paths
+    from copy import deepcopy
+    from . import size_planning as sized
+    from .planned_snapshot import DERIVATION_PROFILE, _sha
+    from .inplane_scaling import GradientLimits
+    require(Path(queue_root).resolve()==Path(mri4all_paths.DATA_QUEUE_ACQ).resolve()
+            and Path(completed_root).resolve()==Path(mri4all_paths.DATA_COMPLETE).resolve(),
+            'Size preview roots must match the configured task roots')
+    require(isinstance(limits,GradientLimits) and _sha(expected_revision),
+            'Explicit offline GradientLimits and draft revision required')
+    output=_check_output(output,queue_root,completed_root)
+    preview=sized.compile_size_plan(folder,plan,exam_id=exam_id,expected_revision=expected_revision,limits=limits)
+    require(isinstance(preview,sized.SizePosePreview),'Invalid compiled size preview')
+    report=preview.report; mat=preview.materialization; p=report['plan']['source']
+    reference=planning.resolve_bound_reference(report['plan']['reference'],completed_root,exam_id)
+    require(report['plan']==dict(deepcopy(plan),target=sized.validate_size_plan(plan,p,reference))
+            and report['offline_limits']==vars(limits),'Compiled size prescription or limits differ from request')
+    # Verify the intermediate bytes before discarding them. The persisted
+    # derivation retains both hashes, not a promise that those files still exist.
+    for key,raw in (('scaled_template_sha256',preview.scaled.template_bytes),
+                    ('scaled_execution_sha256',preview.scaled.execution_bytes)):
+        require(isinstance(raw,bytes) and hashlib.sha256(raw).hexdigest()==report[key],
+                'Intermediate scaling bytes differ from report')
+    proof=jsonable(dict(schema_version=2,profile=DERIVATION_PROFILE,scaling=preview.scaled.report,
+                        positioning=preview.derivation,composition=report))
+    with tempfile.TemporaryDirectory(prefix='.size-preview-',dir=output.parent) as tmp:
+        stage=Path(tmp)/'publish'; stage.mkdir()
+        for name,raw,key in (('template.seq',preview.template_bytes,'derived_template_sha256'),
+                             ('execution.seq',preview.execution_bytes,'execution_sha256')):
+            require(isinstance(raw,bytes) and hashlib.sha256(raw).hexdigest()==report[key],
+                    'Final size preview bytes differ from report')
+            (stage/name).write_bytes(raw)
+        for name,value in (('materialization.json',mat),('derivation.json',proof),('planning.json',report)):
+            (stage/name).write_text(json.dumps(value,indent=2,allow_nan=False)+'\n',encoding='utf-8')
+        from common.planned_task import draft_revision
+        require(draft_revision(folder,exam_id=exam_id)==expected_revision, 'Stale planning draft revision')
+        planning.resolve_bound_reference(report['plan']['reference'],completed_root,exam_id)
+        require(not output.exists() and not output.is_symlink(),'Preview output already exists')
+        stage.rename(output)
+    return report
+
+
+def compile_plan(folder, plan, output, *, queue_root, completed_root, exam_id, expected_revision=None, limits=None):
     """Re-audit inputs, derive a new template, materialize original TE/TR preset.
 
     The current draft and the completed reference are never edited. No protocol
     or queue authorization is created; the GUI commit transaction is a later step.
     """
+    from .planned_snapshot import is_size_plan
+    if is_size_plan(plan):
+        return _compile_size_preview(folder,plan,output,queue_root=queue_root,completed_root=completed_root,
+                                     exam_id=exam_id,expected_revision=expected_revision,limits=limits)
+    require(limits is None and expected_revision is None, 'Offline size limits supplied for a rigid plan')
     from sequence_backend.library import validate_execution
     from sequence_backend.soft_delay import materialize
     output = _check_output(output,queue_root,completed_root)

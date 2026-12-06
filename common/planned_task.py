@@ -21,6 +21,7 @@ from sequence_backend import planned_snapshot as ps
 
 COMMIT_KEY = 'pulseq_planning_commit'
 COMMIT_PROFILE = 'committed_selective_2d_plan_v1'
+COMMIT_PROFILE_V2 = 'committed_selective_2d_inplane_plan_v2'
 EMPTY_DIRS = ('rawdata', 'dicom', 'temp', 'other')
 
 
@@ -41,7 +42,8 @@ def _receipt(scan, snapshot, directory):
     source = link['plan']['source']
     require(source['scan_id'] == scan.id and source['exam_id'] == scan.exam.id,
             'Planned snapshot does not belong to this ScanTask')
-    return dict(schema_version=1, profile=COMMIT_PROFILE, scan_id=scan.id,
+    sized=link['profile']==ps.SIZE_PROFILE
+    return dict(schema_version=2 if sized else 1, profile=COMMIT_PROFILE_V2 if sized else COMMIT_PROFILE, scan_id=scan.id,
                 exam_id=scan.exam.id, execution_sha256=snapshot['execution_sha256'],
                 template_id=snapshot['template_id'], protocol_id=snapshot['protocol_id'],
                 snapshot_files_sha256=_snapshot_files(directory, snapshot), hardware='not_checked')
@@ -142,7 +144,7 @@ def _exchange_directories(left, right):
         raise OSError(err,os.strerror(err),str(left))
 
 
-def commit_plan(folder, plan, *, exam_id, expected_revision):
+def commit_plan(folder, plan, *, exam_id, expected_revision, limits=None):
     """Compile outside the queue, then atomically replace an unscheduled draft.
 
     The caller obtains expected_revision before presenting a plan for editing.
@@ -159,6 +161,14 @@ def commit_plan(folder, plan, *, exam_id, expected_revision):
     args = dict(queue_root=root,exam_id=exam_id)
     scan, current, revision = _capture(folder,**args)
     require(revision == expected_revision, 'Stale planning draft revision')
+    sized=ps.is_size_plan(plan)
+    if sized:
+        from sequence_backend.inplane_scaling import GradientLimits
+        require(isinstance(limits,GradientLimits),'Explicit offline GradientLimits required for size commit')
+    else:
+        require(limits is None,'Offline size limits supplied for a rigid plan')
+        require(current['validation'].get('planning',{}).get('profile')!=ps.SIZE_PROFILE,
+                'Size-aware draft requires a size-aware plan')
     # Stage beside (not inside) the queue. Same-filesystem is essential.
     with tempfile.TemporaryDirectory(prefix='.planning-commit-',dir=root.parent,ignore_cleanup_errors=True) as tmp:
         stage = Path(tmp)/'replacement'; stage.mkdir()
@@ -166,8 +176,10 @@ def commit_plan(folder, plan, *, exam_id, expected_revision):
         for name in EMPTY_DIRS:
             (stage/name).mkdir()
         candidate = stage/'seq'
-        prepared = ps.prepare_planned_snapshot(folder,plan,candidate,completed_root=completed,**args)
+        kwargs=dict(expected_revision=revision,limits=limits) if sized else {}
+        prepared = ps.prepare_planned_snapshot(folder,plan,candidate,completed_root=completed,**args,**kwargs)
         link = prepared['validation']['planning']
+        require((link['profile']==ps.SIZE_PROFILE)==sized,'Prepared plan profile differs from requested commit')
         require(read_snapshot(candidate) == prepared, 'Prepared snapshot changed')
         source_dir = folder/'seq'
         if 'planning' in current['validation']:

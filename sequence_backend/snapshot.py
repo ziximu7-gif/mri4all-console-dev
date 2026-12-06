@@ -54,6 +54,9 @@ def read_snapshot(directory, *, _allow_planned=True):
                   'name': protocol['name'], 'parameters_s': protocol['parameters_s'],
                   'validation': validation}
         planned = 'planning' in validation
+        intermediate=directory/'planning_scaled'
+        require(not intermediate.exists() and not intermediate.is_symlink(),
+                'Unexpected intermediate scaling archive')
         reserved = [directory / name for name in ('planning_source', 'planning_derivation.json')]
         present = [path.exists() or path.is_symlink() for path in reserved]
         require((planned and all(present)) or (not planned and not any(present)),

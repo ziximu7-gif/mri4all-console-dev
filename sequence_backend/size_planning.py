@@ -1,7 +1,7 @@
 """Versioned selective-2D size/pose planning; read-only composite compiler.
 
-This is the preparation half of size-aware planning, NOT task admission.
-Keep the existing rigid v1 Plan/Snapshot/Commit contract unchanged. A v2 plan
+This is the Pulseq-specific size/pose compiler, not a transaction layer.
+The shared planned_execution and planned_snapshot APIs own publication. A v2 plan
 binds the ORIGINAL source and completed reference. Only its target contains
 new dimensions. Reuse the audited native-axis scaling and existing rigid
 compiler, in that order. Return bytes and reports, never a queue snapshot.
@@ -134,10 +134,22 @@ def open_size_plan(folder, *, exam_id, reference_scan_id=None):
     args = dict(queue_root=mri4all_paths.DATA_QUEUE_ACQ, completed_root=mri4all_paths.DATA_COMPLETE,
                 exam_id=exam_id)
     revision = planned_task.draft_revision(folder, exam_id=exam_id)
-    rigid = compiler.initial_plan(folder, reference_scan_id=reference_scan_id, **args)
-    source = compiler.read_planning_source(folder, queue_root=args['queue_root'],exam_id=exam_id)
-    reference = planning.resolve_bound_reference(rigid['reference'],args['completed_root'],exam_id)
-    plan = create_size_plan(rigid, source, reference, target_read_phase_m=source['recon_fov_m'][:2])
+    from .planned_snapshot import SIZE_PROFILE
+    _,active=compiler._read_draft(folder,queue_root=args['queue_root'],exam_id=exam_id)
+    source=compiler.read_planning_source(folder,queue_root=args['queue_root'],exam_id=exam_id)
+    link=active['validation'].get('planning',{})
+    if link.get('profile')==SIZE_PROFILE:
+        prior=deepcopy(link['plan'])
+        if reference_scan_id is None:
+            reference=planning.resolve_bound_reference(prior['reference'],args['completed_root'],exam_id)
+        else:
+            reference=planning.resolve_reference(args['completed_root'],exam_id,scan_id=reference_scan_id)
+            prior['reference']=planning.reference_binding(reference)
+        plan=dict(prior,target=validate_size_plan(prior,source,reference))
+    else:
+        rigid=compiler.initial_plan(folder,reference_scan_id=reference_scan_id,**args)
+        reference=planning.resolve_bound_reference(rigid['reference'],args['completed_root'],exam_id)
+        plan=create_size_plan(rigid,source,reference,target_read_phase_m=source['recon_fov_m'][:2])
     require(planned_task.draft_revision(folder,exam_id=exam_id) == revision,
             'Stale planning draft revision')
     return revision, plan, reference
@@ -234,9 +246,9 @@ class SizePosePreview:
 def compile_size_plan(folder, plan, *, exam_id, expected_revision, limits):
     """Original -> verified scaled native template -> rigid pose -> execution.
 
-    No writes to task, reference, library or output dirs. Retain intermediate
-    proof bytes for future snapshot linkage. Re-read all bound inputs and the
-    opaque revision before returning. Not compatible with v1 commit_plan.
+    No writes to task, reference, library or output dirs. Return intermediate
+    bytes for verification by the common compiler adapter. The published
+    snapshot stores their hashes, not the intermediate files.
     """
     from common.constants import mri4all_paths
     from common import planned_task, pulseq_planning as planning
