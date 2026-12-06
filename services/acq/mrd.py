@@ -1,6 +1,6 @@
 """ISMRMRD serialization of validated, device-neutral AcquisitionData.
 
-Current profile: aligned single-plane full Cartesian. No phase correction,
+Profiles: aligned full Cartesian planes and native offline single volumes. No phase correction,
 no synthetic trajectory, and no device-specific communication.
 """
 from __future__ import annotations
@@ -10,7 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
-from common.acquisition_data import TRAJECTORY_CONVENTION, validate_acquisition
+from common.acquisition_data import (TRAJECTORY_CONVENTION, validate_acquisition,
+                                     validate_event_alignment, volume_grid_context)
 from sequence_backend.snapshot import require
 
 
@@ -27,6 +28,8 @@ def prepare_mrd_groups(groups):
     first, first_acq = groups[0]
     m = first['validation']['metadata']
     nx, ny, nz = map(int, m['encoded_matrix'])
+    nread = ny*nz
+    require(nz == 1 or len(groups) == 1, 'Grouped MRD is restricted to 2D planes, not volumes')
     fov = np.asarray(m['encoded_fov_m'], dtype=float)
     rows = []
     for slc, (context, a) in enumerate(groups):
@@ -44,7 +47,7 @@ def prepare_mrd_groups(groups):
         position_mm = np.asarray(a.position_m, dtype=float)*1000
         data = np.asarray(a.signal).astype(np.complex64)
         k = np.asarray(a.trajectory, dtype=float).reshape(-1,3)
-        traj = ((k @ directions)*fov).reshape(ny,nx,3).astype(np.float32)
+        traj = ((k @ directions)*fov).reshape(nread,nx,3).astype(np.float32)
         require(np.all(np.isfinite(data)) and np.all(np.isfinite(traj))
                 and np.all(np.isfinite(position_mm.astype(np.float32))),
                 'MRD float32 conversion overflow')
@@ -55,16 +58,26 @@ def prepare_mrd_groups(groups):
                     'MRD groups overlap or are out of chronological order')
             np.testing.assert_allclose(a.dwell_s, first_acq.dwell_s[0],rtol=0,atol=1e-12)
         k_back = (traj.astype(float).reshape(-1,3)/fov) @ directions.T
-        rows.append(dict(slc=slc, first_readout=slc*ny, readouts=ny,
+        rows.append(dict(slc=slc, first_readout=slc*nread, readouts=nread,
             data=data, traj=traj, directions=directions, position_mm=position_mm,
-            lin=np.asarray(a.labels['LIN']), par=np.asarray(a.labels.get('PAR',np.zeros(ny,dtype=int))),
+            lin=np.asarray(a.labels['LIN']), par=np.asarray(a.labels.get('PAR',np.zeros(nread,dtype=int))),
             dwell=np.asarray(a.dwell_s,dtype=float), adc_event_ids=np.asarray(a.adc_event_ids),
             trajectory_float32_max_error_cycles_m=float(np.max(np.abs(k_back-k)))))
     return rows
 
 
-def write_mrd(path, snapshot, acquisition):
-    """The original one-plane entry point and report contract."""
+def write_mrd(path, snapshot, acquisition, *, events=None):
+    """One plane or one native offline volume. Volume requires exact ADC events."""
+    if snapshot['validation']['metadata']['encoded_matrix'][2] > 1:
+        from sequence_backend.adc_events import ADCEventTable
+        grid = volume_grid_context(snapshot)
+        require(isinstance(events, ADCEventTable), 'Volume MRD requires the exact ADC event table')
+        np.testing.assert_array_equal(events.block_ids, grid['adc_block_ids'])
+        require(events.execution_sha256 == snapshot['execution_sha256']
+                and np.all(events.frequency_hz == 0), 'Unsupported volume ADC event provenance')
+        validate_event_alignment(acquisition, events)
+    elif events is not None:
+        validate_event_alignment(acquisition, events)
     return _write_mrd(path, ((snapshot, acquisition),))
 
 
@@ -82,7 +95,8 @@ def _write_mrd(path, groups):
     snapshot, acquisition = groups[0]
     m = snapshot['validation']['metadata']
     nx, ny, nz = map(int,m['encoded_matrix'])
-    total_readouts = len(rows)*ny
+    nread = ny*nz
+    total_readouts = len(rows)*nread
     system = acquisition.system
     channels = rows[0]['data'].shape[1]
     # Flatten only chronological groups. Geometry is selected per acquisition.
@@ -130,7 +144,7 @@ def _write_mrd(path, groups):
     with ismrmrd.Dataset(str(path), 'dataset', create_if_needed=True) as ds:
         ds.write_xml_header(hdr.toXML())
         for i in range(total_readouts):
-            row = rows[i//ny]
+            row = rows[i//nread]
             directions, position_mm = row['directions'], row['position_mm']
             acq = ismrmrd.Acquisition.from_array(data[i], traj[i])
             acq.scan_counter = i
@@ -154,6 +168,11 @@ def _write_mrd(path, groups):
         slice_limit = encoding.encodingLimits.slice
         require((slice_limit.minimum,slice_limit.maximum,slice_limit.center) == (0,len(rows)-1,0),
                 'MRD SLC limits changed')
+        if nz > 1:
+            for i, key in enumerate(('center_sample','center_line','center_partition')):
+                bound = getattr(encoding.encodingLimits,f'kspace_encoding_step_{i}')
+                require((bound.minimum,bound.maximum,bound.center) == (0,m['encoded_matrix'][i]-1,m[key]),
+                        'MRD volume encoding limits changed')
         require(read_header.acquisitionSystemInformation.systemVendor == system.vendor
                 and read_header.acquisitionSystemInformation.receiverChannels == channels,
                 'MRD system information mismatch')
@@ -163,7 +182,7 @@ def _write_mrd(path, groups):
             np.testing.assert_allclose([s.fieldOfView_mm.x, s.fieldOfView_mm.y, s.fieldOfView_mm.z],
                                        np.asarray(fov_m)*1000, atol=1e-6, rtol=1e-7)
         for i in range(total_readouts):
-            row = rows[i//ny]
+            row = rows[i//nread]
             directions, position_mm = row['directions'], row['position_mm']
             a = ds.read_acquisition(i)
             require(a.scan_counter == i and a.idx.slice == row['slc'], 'MRD SLC/order mismatch')
@@ -183,6 +202,10 @@ def _write_mrd(path, groups):
                 phase_convention=acquisition.phase_convention, trajectory_source=acquisition.trajectory_source,
                 trajectory_float32_max_error_cycles_m=max(r['trajectory_float32_max_error_cycles_m'] for r in rows),
                 signal_peak=float(np.max(np.abs(data))), roundtrip='passed')
+    if nz > 1:
+        report.update(volume_grid_profile=volume_grid_context(snapshot)['profile'],
+                      execution_sha256=snapshot['execution_sha256'], backend=acquisition.backend,
+                      status='offline_volume_mrd', acquisition='not_authorized', hardware='not_checked')
     if len(rows) == 1:
         report.update(logical_to_scanner=rows[0]['directions'].tolist(),
                       position_m=np.asarray(acquisition.position_m).tolist())

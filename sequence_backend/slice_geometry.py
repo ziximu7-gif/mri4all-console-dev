@@ -189,9 +189,14 @@ def small_tip_half_power_bandwidth_hz(envelope, dt):
 
 def audit_rf_blocks(seq, grid, normal, offset_m):
     """Check every excitation/ADC pair against an independent plane prescription."""
+    frame = encoding_frame(grid)
+    return _audit_rf_pairs(seq, grid, normal, offset_m, frame, grid['encoded_matrix'][1])
+
+
+def _audit_rf_pairs(seq, grid, normal, offset_m, frame, expected_readouts):
+    """Shared RF geometry core; the caller must independently verify its grid."""
     normal = _unit_normal(normal)
     require(np.isfinite(offset_m), 'Invalid prescribed plane offset')
-    frame = encoding_frame(grid)
     require(np.linalg.norm(np.cross(frame[:, 2], normal)) <= NORMAL_SIN_ATOL,
             'ADC encoding plane disagrees with prescribed normal')
     labels = seq.evaluate_labels(evolution='adc')
@@ -239,7 +244,7 @@ def audit_rf_blocks(seq, grid, normal, offset_m):
             pending['adc_block_id'] = int(block_id)
             rows.append(pending)
             pending = None
-    require(pending is None and len(rows) == grid['encoded_matrix'][1], 'Incomplete RF/ADC pairing')
+    require(pending is None and len(rows) == expected_readouts, 'Incomplete RF/ADC pairing')
     return dict(schema_version=1, status='passed_offline_rf_geometry',
                 prescribed_normal=normal.tolist(), prescribed_plane_offset_m=float(offset_m),
                 logical_to_scanner=frame.tolist(), adc_normal_dot_prescribed=float(frame[:,2]@normal),

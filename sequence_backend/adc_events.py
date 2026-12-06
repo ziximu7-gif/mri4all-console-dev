@@ -95,3 +95,49 @@ def load_adc_events(path, snapshot):
                          np.asarray(counts, dtype=np.int64), dwell, freq, phase,
                          labels, t, k, np.asarray(rf_ids, dtype=np.int64),
                          np.asarray(exc, dtype=float), np.asarray(ref, dtype=float), duration)
+
+
+def load_volume_context(path):
+    """Offline single-volume context and exact ADC table, not a task snapshot.
+
+    Reuse the native full-volume audit and existing physical GRE timing
+    measurement. No Soft Delay, Library, scheduling or slab safety admission.
+    """
+    from pathlib import Path
+    from .trajectory import audit_cartesian_volume_file, VOLUME_TIME_ATOL_S
+    from .slice_position import _read_sequence
+    from .soft_delay import measure_gre
+
+    path = Path(path)
+    grid = audit_cartesian_volume_file(path)
+    digest = grid['source_sha256']
+    events = load_adc_events(path, {'execution_sha256': digest})
+    timing, (k, exc, ref, t) = measure_gre(_read_sequence(path, template=False))
+    np.testing.assert_array_equal(k.T, events.trajectory_cycles_m)
+    np.testing.assert_array_equal(t, events.sample_times_s)
+    np.testing.assert_array_equal(exc, events.excitation_times_s)
+    np.testing.assert_array_equal(ref, events.refocusing_times_s)
+    nx, ny, nz = grid['encoded_matrix']
+    require(events.execution_sha256 == digest and events.block_ids.shape == (ny*nz,)
+            and np.all(events.counts == nx)
+            and np.all(events.frequency_hz == 0)
+            and np.allclose(events.dwell_s, grid['dwell_s'], rtol=0, atol=1e-12),
+            'Volume ADC events disagree with grid audit')
+    require(0 < timing['TE'] <= timing['TR'] and np.isfinite(timing['TR'])
+            and events.duration_s + VOLUME_TIME_ATOL_S >= events.sample_times_s[-1],
+            'Invalid physical GRE timing')
+    grid['adc_block_ids'] = events.block_ids.tolist()
+    m = dict(encoded_matrix=grid['encoded_matrix'], recon_matrix=grid['recon_matrix'],
+             encoded_fov_m=grid['encoded_fov_m'], recon_fov_m=grid['recon_fov_m'],
+             center_sample=nx//2, center_line=ny//2, center_partition=nz//2,
+             trajectory_type='cartesian', readout_oversampling_factor=1.,
+             te_s=timing['TE'], tr_s=timing['TR'])
+    context = dict(execution_sha256=digest, validation=dict(metadata=m,
+        volume_grid=grid, status='offline_volume_grid_only'))
+    from common.acquisition_data import volume_grid_context, audit_volume_acquisition_grid
+    volume_grid_context(context)
+    audit_volume_acquisition_grid(events.trajectory_cycles_m, m, grid['logical_to_scanner'],
+        events.labels, grid, sample_times_s=events.sample_times_s, dwell_s=events.dwell_s[0])
+    require(hashlib.sha256(read_bytes(path)).hexdigest() == digest,
+            'Execution changed during volume context read')
+    return context, events

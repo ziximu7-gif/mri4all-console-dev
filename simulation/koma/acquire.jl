@@ -3,7 +3,7 @@ using KomaMRI
 using DelimitedFiles
 using SHA
 
-length(ARGS) in (3, 4) || error("Usage: acquire.jl execution.seq output_directory expected_sha256 [lattice|stratified|shared_water]")
+length(ARGS) in (3, 4) || error("Usage: acquire.jl execution.seq output_directory expected_sha256 [lattice|stratified|shared_water|volume_water]")
 VERSION == v"1.13.4" || error("Expected Julia 1.13.4")
 pkgversion(KomaMRI) == v"0.15.0" || error("Expected KomaMRI 0.15.0")
 source, output, expected_hash = ARGS[1:3]
@@ -26,7 +26,7 @@ rf_rows = reduce(vcat, [reshape(Float64[b, starts[b] + seq.RF[1, b].delay + seq.
     for b in active_rf])
 # Share the exact same physics model with benchmark.jl.
 include(joinpath(@__DIR__, "preview_model.jl"))
-if sampling == "shared_water"
+if sampling in ("shared_water", "volume_water")
     include(joinpath(@__DIR__, "shared_phantom.jl"))
     obj, phantom_name = shared_phantom(), SHARED_PHANTOM_NAME
 else
@@ -47,6 +47,10 @@ bytes2hex(sha256(read(source))) == expected_hash || error("Execution changed dur
 writedlm(joinpath(output, "adc_samples.tsv"), hcat(sampling_times, k, real(signal), imag(signal)), '\t')
 writedlm(joinpath(output, "adc_events.tsv"), adc_rows, '\t')
 writedlm(joinpath(output, "adc_slices.tsv"), hcat(active_adc, [labels[b].SLC for b in active_adc]), '\t')
+# Keep old TSVs unchanged; the explicit volume mode additionally verifies PAR.
+if sampling == "volume_water"
+    writedlm(joinpath(output, "adc_partitions.tsv"), hcat(active_adc, [labels[b].PAR for b in active_adc]), '\t')
+end
 writedlm(joinpath(output, "rf_centers.tsv"), rf_rows, '\t')
 open(joinpath(output, "koma_info.txt"), "w") do io
     println(io, expected_hash)

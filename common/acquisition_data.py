@@ -1,4 +1,4 @@
-"""Device-neutral acquired samples for the current full Cartesian 2D profile."""
+"""Device-neutral acquired samples for full Cartesian planes and offline volumes."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -71,6 +71,73 @@ def audit_acquisition_grid(k_scanner, metadata, directions, labels, grid=None, *
     return audit
 
 
+def volume_grid_context(snapshot):
+    """Require the explicit native 3D offline profile, not a 2D/queue record.
+
+    The native file audit supplies the nominal frame and readout order; the
+    acquired trajectory must be audited independently. This record never
+    authorizes hardware or queue execution.
+    """
+    from sequence_backend.trajectory import VOLUME_GRID_PROFILE, VOLUME_GRID_ATOL
+    v = snapshot['validation']
+    m = v['metadata']
+    g = v.get('volume_grid')
+    require(v.get('status') == 'offline_volume_grid_only' and isinstance(g, dict)
+            and not any(key in v for key in ('localizer_audit', 'fov_position', 'planning', 'grid')),
+            'Expected an explicit offline single-volume grid context')
+    sha = snapshot['execution_sha256']
+    require(isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha) is not None
+            and g.get('schema_version') == 1 and g.get('profile') == VOLUME_GRID_PROFILE
+            and g.get('status') == 'passed_volume_grid_only'
+            and g.get('acquisition') == 'not_authorized' and g.get('hardware') == 'not_checked'
+            and g.get('source_sha256') == sha, 'Volume grid provenance mismatch')
+    matrix = m['encoded_matrix']
+    require(isinstance(matrix, (tuple,list)) and len(matrix) == 3
+            and all(type(n) is int and 2 <= n <= 65535 for n in matrix), 'Invalid volume matrix')
+    nx, ny, nz = matrix
+    require(list(matrix) == list(m['recon_matrix']) == g.get('encoded_matrix') == g.get('recon_matrix')
+            and [m[key] for key in ('center_sample','center_line','center_partition')]
+                == [nx//2,ny//2,nz//2] == g.get('kspace_center_indices')
+            and g.get('readout_count') == ny*nz and g.get('samples') == nx*ny*nz
+            and m.get('trajectory_type') == 'cartesian'
+            and m.get('readout_oversampling_factor') == 1., 'Volume encoding dimensions mismatch')
+    fov = np.asarray(m['encoded_fov_m'])
+    require(fov.shape == (3,) and fov.dtype.kind in 'iuf' and np.all(np.isfinite(fov)) and np.all(fov > 0)
+            and np.array_equal(fov, m['recon_fov_m']) and np.array_equal(fov, g.get('encoded_fov_m'))
+            and np.array_equal(fov, g.get('recon_fov_m')), 'Volume FOV mismatch')
+    require(all(isinstance(x,(int,float)) and not isinstance(x,bool) and np.isfinite(x) and x > 0
+                for x in (m['te_s'], m['tr_s'], g.get('dwell_s'))) and m['te_s'] <= m['tr_s'],
+            'Invalid volume timing')
+    frame = np.asarray(g.get('logical_to_scanner'))
+    require(frame.shape == (3,3) and frame.dtype.kind in 'iuf'
+            and np.all(np.isin(frame,[-1,0,1])) and np.array_equal(frame.T @ frame,np.eye(3))
+            and np.linalg.det(frame) == 1., 'Expected signed native volume frame')
+    order = np.asarray(g.get('readout_order'))
+    ids = np.asarray(g.get('adc_block_ids'))
+    errors = np.asarray(g.get('max_error_normalized'))
+    require(order.shape == ids.shape == (ny*nz,) and order.dtype.kind in 'iu' and ids.dtype.kind in 'iu'
+            and np.array_equal(np.sort(order),np.arange(ny*nz))
+            and np.all(ids > 0) and np.all(ids[1:] > ids[:-1])
+            and errors.shape == (3,) and errors.dtype.kind in 'iuf' and np.all(np.isfinite(errors))
+            and np.all((errors >= 0) & (errors <= VOLUME_GRID_ATOL)), 'Invalid volume grid audit record')
+    return g
+
+
+def audit_volume_acquisition_grid(k_scanner, metadata, directions, labels, grid, *, sample_times_s, dwell_s):
+    """Compare actual samples with the native volume grid, without snapping."""
+    from sequence_backend.trajectory import audit_cartesian_volume_grid
+    nx, ny, nz = metadata['encoded_matrix']
+    k = np.asarray(k_scanner)
+    require(k.shape == (ny*nz,nx,3) or k.shape == (ny*nz*nx,3), 'Invalid volume trajectory shape')
+    np.testing.assert_array_equal(directions, grid['logical_to_scanner'])
+    audit = audit_cartesian_volume_grid(counts=np.full(ny*nz,nx,dtype=int), labels=labels,
+        k_scanner=k.reshape(-1,3), sample_times_s=np.asarray(sample_times_s).reshape(-1),
+        encoded_matrix=metadata['encoded_matrix'], encoded_fov_m=metadata['encoded_fov_m'], dwell_s=dwell_s)
+    np.testing.assert_array_equal(audit['logical_to_scanner'], grid['logical_to_scanner'])
+    np.testing.assert_array_equal(audit['readout_order'], grid['readout_order'])
+    return audit
+
+
 def validate_acquisition(a, snapshot, *, slice_index=0):
     """Reject invalid data; never normalize, reorder, conjugate or snap it."""
     require(type(slice_index) is int and 0 <= slice_index <= 65535, 'Invalid slice index')
@@ -83,38 +150,52 @@ def validate_acquisition(a, snapshot, *, slice_index=0):
     require(a.trajectory_source in TRAJECTORY_SOURCES, 'Unknown trajectory source')
     m = snapshot['validation']['metadata']
     nx, ny, nz = map(int, m['encoded_matrix'])
-    require(nx >= 2 and ny >= 2 and nz == 1 and m['recon_matrix'][2] == 1,
-            'Only the current single-plane Cartesian writer profile is supported')
+    volume = nz > 1
+    grid = volume_grid_context(snapshot) if volume else None
+    if volume:
+        require(slice_index == 0, 'Volume acquisition must have SLC=0')
+    else:
+        require(nx >= 2 and ny >= 2 and nz == 1 and m['recon_matrix'][2] == 1,
+                'Only the current single-plane Cartesian writer profile is supported')
+        require('volume_grid' not in snapshot['validation'], 'Unexpected volume grid on a plane')
+    nread = ny*nz
     fov = np.asarray(m['encoded_fov_m'], dtype=float)
     require(fov.shape == (3,) and np.all(np.isfinite(fov)) and np.all(fov > 0), 'Invalid encoded FOV')
     signal = np.asarray(a.signal)
-    require(signal.ndim == 3 and signal.shape[0] == ny and signal.shape[2] == nx
+    require(signal.ndim == 3 and signal.shape[0] == nread and signal.shape[2] == nx
             and 1 <= signal.shape[1] <= 64 and signal.dtype.kind == 'c'
             and np.all(np.isfinite(signal)) and np.max(np.abs(signal)) > 0,
             'Invalid or empty complex acquisition data')
     k = np.asarray(a.trajectory, dtype=float)
     t = np.asarray(a.sample_times_s, dtype=float)
     dwell = np.asarray(a.dwell_s, dtype=float)
-    require(k.shape == (ny, nx, 3) and np.all(np.isfinite(k)), 'Invalid physical trajectory')
-    require(t.shape == (ny, nx) and np.all(np.isfinite(t)) and t[0, 0] >= 0
+    require(k.shape == (nread, nx, 3) and np.all(np.isfinite(k)), 'Invalid physical trajectory')
+    require(t.shape == (nread, nx) and np.all(np.isfinite(t)) and t[0, 0] >= 0
             and np.all(np.diff(t.ravel()) > 0), 'Invalid chronological ADC sample times')
-    require(dwell.shape == (ny,) and np.all(np.isfinite(dwell)) and np.all(dwell > 0),
+    require(dwell.shape == (nread,) and np.all(np.isfinite(dwell)) and np.all(dwell > 0),
             'Invalid ADC dwell')
-    np.testing.assert_allclose(np.diff(t, axis=1), np.broadcast_to(dwell[:, None], (ny, nx-1)),
+    np.testing.assert_allclose(np.diff(t, axis=1), np.broadcast_to(dwell[:, None], (nread, nx-1)),
                                atol=1e-9, rtol=0, err_msg='ADC dwell/sample-time mismatch')
     np.testing.assert_allclose(dwell, dwell[0], atol=1e-12, rtol=0, err_msg='Nonuniform ADC dwell')
     ids = np.asarray(a.adc_event_ids)
-    require(ids.shape == (ny,) and ids.dtype.kind in 'iu' and np.all(ids > 0)
+    require(ids.shape == (nread,) and ids.dtype.kind in 'iu' and np.all(ids > 0)
             and np.all(ids[1:] > ids[:-1]), 'Missing, duplicate or out-of-order ADC event IDs')
+    if volume:
+        np.testing.assert_array_equal(ids, grid['adc_block_ids'])
+        np.testing.assert_allclose(dwell, grid['dwell_s'], atol=1e-12, rtol=0)
+        require('PAR' in a.labels, 'Missing PAR label for volume')
     require('LIN' in a.labels, 'Missing LIN label')
     for name, values in a.labels.items():
         v = np.asarray(values)
-        require(v.shape == (ny,) and v.dtype.kind in 'iu', f'Invalid ADC label {name}')
-        if name == 'LIN':
+        require(v.shape == (nread,) and v.dtype.kind in 'iu', f'Invalid ADC label {name}')
+        if volume and name in ('LIN','PAR'):
+            # Pair coverage, range and physical coordinates are checked below.
+            pass
+        elif name == 'LIN':
             require(sorted(v.tolist()) == list(range(ny)), 'Incomplete or duplicate LIN coverage')
         elif name == 'SLC':
             require(np.all(v == slice_index), 'Unexpected SLC for acquisition group')
-        elif name == 'IMA':
+        elif name == 'IMA' and not volume:
             require(np.all((v == 0) | (v == 1)), 'Invalid IMA label')
         else:
             require(np.all(v == 0), f'Unsupported active ADC label {name}')
@@ -133,8 +214,13 @@ def validate_acquisition(a, snapshot, *, slice_index=0):
     require(np.linalg.det(r) > 0, 'Expected right-handed logical frame')
     position = np.asarray(a.position_m, dtype=float)
     require(position.shape == (3,) and np.all(np.isfinite(position)), 'Invalid acquisition position')
-    audit = audit_acquisition_grid(k, m, r, a.labels, snapshot['validation'].get('grid'),
-                                   prescribed_frame=prescribed_frame)
+    if volume:
+        np.testing.assert_array_equal(position, np.zeros(3))
+        audit = audit_volume_acquisition_grid(k, m, r, a.labels, grid,
+                                               sample_times_s=t, dwell_s=dwell[0])
+    else:
+        audit = audit_acquisition_grid(k, m, r, a.labels, snapshot['validation'].get('grid'),
+                                       prescribed_frame=prescribed_frame)
     require(isinstance(a.system, AcquisitionSystem), 'Missing acquisition system information')
     for value in (a.system.vendor, a.system.model, a.system.geometry_scope,
                   a.system.timestamp_scope, a.system.signal_source):

@@ -1,4 +1,4 @@
-"""MRpro reconstruction of an acquired, aligned 2D Pulseq simulation.
+"""MRpro reconstruction of aligned 2D simulations and offline native volumes.
 
 The MRD is the data source. No legacy phase compensation, synthetic trajectory,
 conjugation, sample rounding, fitted normalization, or hardware/patient claims.
@@ -16,7 +16,8 @@ import numpy as np
 
 from sequence_backend.snapshot import read_snapshot, require
 from common.acquisition_data import (TRAJECTORY_CONVENTION as CONVENTION, PHASE_CONVENTION,
-                                     audit_acquisition_grid)
+                                     audit_acquisition_grid, audit_volume_acquisition_grid,
+                                     volume_grid_context)
 from common.koma_preview import (check_koma_preview_profile, MAX_THROUGH_PLANE_PHASE_SPAN_RAD,
                                  SHARED_PHANTOM_NAME, SHARED_SAMPLING, SHARED_GEOMETRY_SCOPE,
                                  check_shared_slice, shared_normal_phase_bounds)
@@ -115,7 +116,7 @@ def check_koma_report(snapshot, report):
     return directions
 
 
-def check_header(header, metadata, execution_sha, ismrmrd):
+def check_header(header, metadata, execution_sha, ismrmrd, *, channels=1):
     require(len(header.encoding) == 1, 'Expected one encoding space')
     enc = header.encoding[0]
     require(enc.trajectory == ismrmrd.xsd.trajectoryType('cartesian'), 'Expected Cartesian acquisition')
@@ -131,7 +132,14 @@ def check_header(header, metadata, execution_sha, ismrmrd):
     np.testing.assert_allclose(header.sequenceParameters.TE, [metadata['te_s']*1000], atol=1e-6, rtol=1e-7)
     np.testing.assert_allclose(header.sequenceParameters.TR, [metadata['tr_s']*1000], atol=1e-6, rtol=1e-7)
     sys = header.acquisitionSystemInformation
-    require(sys.receiverChannels == 1, 'Current reconstruction requires one receive channel')
+    require(type(channels) is int and 1 <= channels <= 64 and sys.receiverChannels == channels,
+            'Current reconstruction requires one receive channel' if channels == 1
+            else 'MRD receiver channel count mismatch')
+    if metadata['encoded_matrix'][2] > 1:
+        for name in ('slice','average','contrast','phase','repetition','set','segment'):
+            bound = getattr(enc.encodingLimits,name)
+            require((bound.minimum,bound.maximum,bound.center) == (0,0,0),
+                    'Volume MRD must have singleton '+name)
     pairs = [(p.name,p.value) for p in header.userParameters.userParameterString]
     fields = dict(pairs)
     require(len(fields) == len(pairs) and fields.get('MRI4ALL.ExecutionSHA256') == execution_sha
@@ -159,40 +167,66 @@ def check_koma_header(header, fields, report):
 
 
 def check_acquisitions(acqs, metadata, directions, *, grid=None, position_m=None, prescribed_frame=None,
-                       first_readout=0, slice_index=0):
+                       first_readout=0, slice_index=0, channels=1, volume_events=None):
     nx, ny, nz = metadata['encoded_matrix']
-    require(len(acqs) == ny, 'MRD readout count mismatch')
+    volume = nz > 1
+    nread = ny*nz
+    if volume:
+        require(volume_events is not None and grid is not None and slice_index == first_readout == 0
+                and prescribed_frame is None and type(channels) is int and 1 <= channels <= 64,
+                'Missing native volume context or unsupported acquisition layout')
+    else:
+        require(nz == 1 and channels == 1 and volume_events is None, 'Expected one receive channel in a 2D plane')
+    require(len(acqs) == nread, 'MRD readout count mismatch')
     position_mm = (np.zeros(3) if position_m is None else np.asarray(position_m)*1000).astype(np.float32)
-    lin = []
+    lin, par = [], []
     for i, a in enumerate(acqs):
         require(a.scan_counter == first_readout+i and a.idx.slice == slice_index
                 and a.flags == 0 and a.encoding_space_ref == 0
-                and a.active_channels == a.available_channels == 1
+                and a.active_channels == a.available_channels == channels
                 and a.number_of_samples == nx and a.trajectory_dimensions == 3
                 and a.discard_pre == a.discard_post == 0
                 and a.center_sample == metadata['center_sample']
                 and np.isfinite(a.sample_time_us) and a.sample_time_us > 0,
                 'Unexpected acquisition header, flags, sample layout, or dwell')
-        require(all(getattr(a.idx,k) == 0 for k in ('kspace_encode_step_2', 'average',
-                                                  'contrast', 'phase', 'repetition', 'set', 'segment')),
-                'Unsupported encoding counter')
-        require(a.data.shape == (1,nx) and a.traj.shape == (nx,3)
+        require(all(getattr(a.idx,k) == 0 for k in ('average',
+                                                  'contrast', 'phase', 'repetition', 'set', 'segment'))
+                and (volume or a.idx.kspace_encode_step_2 == 0), 'Unsupported encoding counter')
+        if volume:
+            require(int(a.channel_mask[0]) == (1 << channels)-1
+                    and not any(a.channel_mask[1:]), 'MRD volume channel mask mismatch')
+        require(a.data.shape == (channels,nx) and a.traj.shape == (nx,3)
+                and (not volume or (a.data.dtype.kind == 'c' and a.traj.dtype.kind == 'f'))
                 and np.all(np.isfinite(a.data)) and np.all(np.isfinite(a.traj)),
                 'Nonfinite or invalid MRD samples')
         np.testing.assert_array_equal(np.column_stack((a.read_dir,a.phase_dir,a.slice_dir)),
                                       np.asarray(directions,dtype=np.float32))
         np.testing.assert_array_equal(a.position, position_mm)
         lin.append(int(a.idx.kspace_encode_step_1))
-    require(sorted(lin) == list(range(ny)), 'Incomplete or duplicate LIN coverage')
+        par.append(int(a.idx.kspace_encode_step_2))
+    if not volume:
+        require(sorted(lin) == list(range(ny)), 'Incomplete or duplicate LIN coverage')
     dwell = np.asarray([a.sample_time_us for a in acqs], dtype=float)
     require(np.max(np.abs(dwell-dwell[0])) <= 1e-6, 'Nonuniform ADC dwell')
     data = np.stack([a.data for a in acqs])
     traj = np.stack([a.traj for a in acqs])
     require(np.max(np.abs(data)) > 0, 'Empty MRD signal')
     k_scanner = (traj.astype(float).reshape(-1,3)/metadata['encoded_fov_m']) @ directions.T
-    audit = audit_acquisition_grid(k_scanner,metadata,directions,{'LIN':lin},grid,
-                                   prescribed_frame=prescribed_frame)
-    return data, traj, np.argsort(lin), audit
+    if volume:
+        # MRD contains dwell, not the original sequence-relative ADC times.
+        # Use the exact nominal execution timeline only for the grid audit;
+        # independently verify stored dwell and chronological LIN/PAR.
+        np.testing.assert_array_equal(lin, volume_events.labels['LIN'])
+        np.testing.assert_array_equal(par, volume_events.labels['PAR'])
+        np.testing.assert_allclose(dwell, volume_events.dwell_s*1e6, atol=1e-6, rtol=1e-7)
+        audit = audit_volume_acquisition_grid(k_scanner,metadata,directions,{'LIN':lin,'PAR':par},grid,
+            sample_times_s=volume_events.sample_times_s,dwell_s=volume_events.dwell_s[0])
+        order = np.asarray(audit['readout_order'],dtype=int)
+    else:
+        audit = audit_acquisition_grid(k_scanner,metadata,directions,{'LIN':lin},grid,
+                                       prescribed_frame=prescribed_frame)
+        order = np.argsort(lin)
+    return data, traj, order, audit
 
 
 def _exact_mrpro_trajectory(xyz):
@@ -255,26 +289,36 @@ def _check_mrpro_reduced_coordinate(actual, expected):
 
 
 def _reconstruct_aligned_2d(header, acqs, m, data, traj, order):
-    """Common numerical core; called only after MRD and source admission."""
+    """Preserve the single-plane numerical interface and result layout."""
+    require(m['encoded_matrix'][2] == m['recon_matrix'][2] == data.shape[1] == 1,
+            'Expected a single-coil 2D reconstruction')
+    image, residual, shape = _reconstruct_aligned_cartesian(header, acqs, m, data, traj, order)
+    return image[0,0], residual, shape
+
+
+def _reconstruct_aligned_cartesian(header, acqs, m, data, traj, order):
+    """Shared MRpro core after admission; complex coil images in C,Z,Y,X."""
     import torch
     from mrpro.data import KData
     from mrpro.operators import NonUniformFastFourierOp
 
-    nx, ny, _ = m['encoded_matrix']
-    rx, ry, _ = m['recon_matrix']
+    nx, ny, nz = m['encoded_matrix']
+    rx, ry, rz = m['recon_matrix']
+    channels = data.shape[1]
     # Give MRpro the EXACT chronological samples. A normal KTrajectory
     # constructor would compress the original first readout before LIN sort.
     kt = _exact_mrpro_trajectory(traj[:,None,None,None,:,:])
     kd = KData.from_ismrmrd(header, acqs, trajectory=kt, acquisition_filter_criterion=None)
-    expected_shape = (1,1,1,ny,nx)
+    expected_shape = (1,channels,nz,ny,nx)
     require(tuple(kd.data.shape) == expected_shape, 'Unexpected MRpro k-space layout')
-    require(tuple(kd.header.encoding_matrix.zyx) == (1,ny,nx)
-            and tuple(kd.header.recon_matrix.zyx) == (1,ry,rx), 'MRpro matrix mismatch')
-    np.testing.assert_array_equal(kd.data.detach().cpu().numpy().reshape(ny,nx), data[order,0,:])
+    require(tuple(kd.header.encoding_matrix.zyx) == (nz,ny,nx)
+            and tuple(kd.header.recon_matrix.zyx) == (rz,ry,rx), 'MRpro matrix mismatch')
+    expected_data = data[order].reshape(nz,ny,channels,nx).transpose(2,0,1,3)[None]
+    np.testing.assert_array_equal(kd.data.detach().cpu().numpy(), expected_data)
     # Validate MRpro's data sorting above and its trajectory reduction here.
     # Its reshape_by_idx compresses near repeats even when construction set
-    # repeat_detection_tolerance=None. Work from the independent LIN order.
-    exact_xyz = np.ascontiguousarray(traj[order][None,None,None,:,:,:])
+    # repeat_detection_tolerance=None. Work from independent (PAR, LIN) order.
+    exact_xyz = np.ascontiguousarray(traj[order].reshape(1,1,nz,ny,nx,3))
     for axis, key in enumerate(('kx','ky','kz')):
         _check_mrpro_reduced_coordinate(getattr(kd.traj,key).detach().cpu().numpy(),
                                         exact_xyz[...,axis])
@@ -282,21 +326,101 @@ def _reconstruct_aligned_2d(header, acqs, m, data, traj, order):
     # again. Keep the physical normal coordinate as well; the admitted 2D
     # projection operator deliberately uses the read/phase coordinates.
     exact_traj = _exact_mrpro_trajectory(exact_xyz)
-    # Source admission has established the single-plane model. Keep all
-    # three trajectory coordinates; use encoded matrix for scaling, including OS.
-    op = NonUniformFastFourierOp(direction=('y','x'), recon_matrix=kd.header.recon_matrix,
+    # The admitted plane uses only read/phase; the native volume uses all
+    # three coordinates. Use the encoded matrix for scaling, including 2D OS.
+    directions = ('y','x') if nz == 1 else ('z','y','x')
+    op = NonUniformFastFourierOp(direction=directions, recon_matrix=kd.header.recon_matrix,
                                  encoding_matrix=kd.header.encoding_matrix,traj=exact_traj)
     with torch.no_grad():
         image, = op.H(kd.data)
-        require(tuple(image.shape) == (1,1,1,ry,rx), 'Unexpected MRpro image layout')
+        require(tuple(image.shape) == (1,channels,rz,ry,rx), 'Unexpected MRpro image layout')
         predicted, = op(image)
         # Diagnostic only: a static Fourier model cannot exactly model arbitrary
         # Bloch contrast evolution, discretized phantom or off-grid spins.
         residual = float((torch.linalg.vector_norm(predicted-kd.data)/torch.linalg.vector_norm(kd.data)).item())
-    image = image.detach().cpu().numpy().reshape(ry,rx)
+    image = image.detach().cpu().numpy()[0]
     require(np.all(np.isfinite(image)) and np.max(np.abs(image)) > 0 and np.isfinite(residual),
             'Nonfinite or empty reconstructed image')
     return image, residual, expected_shape
+
+
+def reconstruct_volume_mrd(path, execution, report, *, koma_report=None):
+    """Offline MRD -> complex C,Z,Y,X, re-auditing the exact native execution.
+
+    Analytic fixtures retain the existing path. Real Koma volumes require the
+    separately verified raw bundle. Production queue gates are unchanged.
+    """
+    import ismrmrd
+    from sequence_backend.adc_events import load_volume_context
+
+    require(version('mrpro') == '0.261015' and version('ismrmrd') == '1.14.2',
+            'MRpro/ISMRMRD version differs from the verified interface')
+    execution = checked_file(execution)
+    snapshot, events = load_volume_context(execution)
+    grid = volume_grid_context(snapshot)
+    m = snapshot['validation']['metadata']
+    nx, ny, nz = m['encoded_matrix']
+    channels = report.get('receiver_channels')
+    expected_backend, expected_trajectory = ('analytic_fixture', 'analytic_fixture') if koma_report is None else ('koma', 'koma_simulated')
+    require(type(channels) is int and 1 <= channels <= 64
+            and report.get('status') == 'offline_volume_mrd'
+            and report.get('volume_grid_profile') == grid['profile']
+            and report.get('acquisition') == 'not_authorized' and report.get('hardware') == 'not_checked'
+            and report.get('execution_sha256') == snapshot['execution_sha256']
+            and report.get('backend') == expected_backend and report.get('trajectory_source') == expected_trajectory
+            and report.get('phase_convention') == PHASE_CONVENTION
+            and report.get('roundtrip') == 'passed' and report.get('trajectory_dimensions') == 3
+            and report.get('readouts') == ny*nz and report.get('samples_per_readout') == nx,
+            'Unsupported offline volume acquisition report')
+    frame = np.asarray(grid['logical_to_scanner'],dtype=float)
+    np.testing.assert_array_equal(report['logical_to_scanner'],frame)
+    np.testing.assert_array_equal(report['position_m'],np.zeros(3))
+    np.testing.assert_array_equal(report['adc_event_ids'],events.block_ids)
+    path = checked_file(path)
+    sha = digest(path)
+    require(sha == report['sha256'], 'MRD SHA256 mismatch')
+    actual = None
+    if koma_report is not None:
+        from services.acq.pulseq_backend import verify_volume_bundle
+        require(channels == 1 and path.name == 'acquisition.mrd' and report == koma_report.get('mrd'),
+                'Koma volume needs its original one-channel MRD bundle')
+        actual = verify_volume_bundle(execution, path.parent, snapshot, events, koma_report)
+    with ismrmrd.File(str(path),'r') as f:
+        ds = f['dataset']
+        header = ds.header
+        require(len(ds.acquisitions) == ny*nz, 'MRD volume readout count mismatch')
+        acqs = list(ds.acquisitions)
+    fields = check_header(header,m,snapshot['execution_sha256'],ismrmrd,channels=channels)
+    require(fields.get('MRI4ALL.AcquisitionBackend') == expected_backend
+            and fields.get('MRI4ALL.TrajectorySource') == expected_trajectory
+            and fields.get('MRI4ALL.PhaseConvention') == PHASE_CONVENTION,
+            'MRD volume provenance mismatch')
+    data,traj,order,audit = check_acquisitions(acqs,m,frame,grid=grid,
+        position_m=np.zeros(3),channels=channels,volume_events=events)
+    if actual is not None:
+        from services.acq.pulseq_backend import VOLUME_GEOMETRY_SCOPE
+        require(header.acquisitionSystemInformation.systemVendor == 'KomaMRI'
+                and fields.get('MRI4ALL.GeometryScope') == VOLUME_GEOMETRY_SCOPE,
+                'Koma volume MRD geometry/system provenance mismatch')
+        np.testing.assert_array_equal(data, actual.signal.astype(np.complex64))
+        np.testing.assert_array_equal(traj, ((actual.trajectory@frame)*m['encoded_fov_m']).astype(np.float32))
+    image,residual,shape = _reconstruct_aligned_cartesian(header,acqs,m,data,traj,order)
+    require(digest(path) == sha and digest(execution) == snapshot['execution_sha256'],
+            'Volume source changed during reconstruction')
+    return image, dict(schema_version=1,engine='mrpro',algorithm='3d_exact_trajectory_nufft_adjoint',
+        status=('reconstructed_offline_volume_fixture' if actual is None else 'reconstructed_offline_koma_volume'), execution_sha256=snapshot['execution_sha256'],
+        mrd_sha256=sha, mrpro_version=version('mrpro'), ismrmrd_version=version('ismrmrd'),
+        torch_version=version('torch'), profile=grid['profile'], acquisition='not_authorized',
+        hardware='not_checked', trajectory_convention=CONVENTION, phase_convention=PHASE_CONVENTION,
+        logical_to_scanner=frame.tolist(),position_m=[0.,0.,0.],
+        encoded_matrix=m['encoded_matrix'],recon_matrix=m['recon_matrix'],
+        encoded_fov_m=m['encoded_fov_m'],recon_fov_m=m['recon_fov_m'],receiver_channels=channels,
+        image_axis_order='channel_partition_phase_read', image_shape=list(image.shape),
+        data_shape=list(shape), coil_combination='none', additional_phase_correction=False,
+        forward_residual_nrmse=residual,residual_scope='diagnostic_only',
+        mrd_grid_max_error_cells_xyz=audit['max_error_normalized'],
+        timestamp_scope=('nominal execution ADC times; MRD dwell independently checked; no measured clock' if actual is None
+                         else 'verified Koma ADC times and MRD dwell; no measured clock'))
 
 
 def reconstruct_mrd(path, snapshot, report):

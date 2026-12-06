@@ -40,7 +40,7 @@ KOMA_STRATIFIED_PHANTOM_MODEL = KOMA_PHANTOM_MODEL + f' stratified seed={STRATIF
 
 
 def phantom_model_name(sampling):
-    if sampling == SHARED_SAMPLING:
+    if sampling in (SHARED_SAMPLING, 'volume_water'):
         return SHARED_PHANTOM_NAME
     require(sampling in ('lattice', 'stratified'), 'Unknown phantom sampling mode')
     return KOMA_PHANTOM_MODEL if sampling == 'lattice' else KOMA_STRATIFIED_PHANTOM_MODEL
@@ -53,7 +53,10 @@ def require(condition, message):
 
 def load_execution(path, snapshot):
     """Interpret the nominal ADC events; this does not authorize MRD publication."""
-    events = load_adc_events(path, snapshot)
+    return _execution_reference(load_adc_events(path, snapshot))
+
+
+def _execution_reference(events):
     require(len(events.refocusing_times_s) == 0
             and len(events.rf_block_ids) == len(events.excitation_times_s) == len(events.block_ids),
             'Unexpected RF/ADC layout')
@@ -367,3 +370,176 @@ def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900,
         require(not any(raw_directory.iterdir()), 'Raw data directory changed during acquisition')
         out.replace(raw_directory)
     return report
+
+
+# Explicit, offline CPU-only native-volume execution. No ScanTask or PREPARED.
+VOLUME_SAMPLING = 'volume_water'
+VOLUME_GEOMETRY_SCOPE = 'synthetic native centred slab; not patient geometry'
+VOLUME_RAW_FILES = ('adc_samples.tsv', 'adc_events.tsv', 'adc_slices.tsv',
+                    'adc_partitions.tsv', 'rf_centers.tsv', 'phantom_spins.tsv',
+                    'koma_info.txt', 'koma.log', 'acquisition.mrd')
+
+
+def audit_volume_preview(execution):
+    """Check a real fixed native 3D GRE, not a Library or task admission."""
+    from sequence_backend.adc_events import load_volume_context
+    from sequence_backend.slice_position import _read_sequence
+    from sequence_backend.slice_geometry import _audit_rf_pairs
+    from common.acquisition_data import volume_grid_context
+    from common.koma_preview import SHARED_HALF_EXTENT_M, MAX_DURATION_S
+    path = Path(execution)
+    require(path.is_file() and not path.is_symlink(), 'Expected a regular native execution.seq')
+    ctx, events = load_volume_context(path)
+    grid = volume_grid_context(ctx)
+    nx, ny, nz = grid['encoded_matrix']
+    # Deliberately small CPU research profile, not hardware safety limits.
+    require(max(nx, ny, nz) <= 64 and nx*ny*nz <= 65536
+            and 0 < events.duration_s <= MAX_DURATION_S,
+            'Volume CPU preview limit: axes <= 64, samples <= 65536, duration <= 60 s')
+    frame = np.asarray(grid['logical_to_scanner'], dtype=float)
+    seq = _read_sequence(path, template=False)
+    for i in seq.block_events:
+        b = seq.get_block(i)
+        require(all(g is None or g.type == 'trap' for g in (b.gx, b.gy, b.gz)),
+                'Volume CPU preview requires trapezoid gradients')
+    slab = _audit_rf_pairs(seq, grid, frame[:, 2], 0., frame, ny*nz)
+    np.testing.assert_array_equal([r['rf_block_id'] for r in slab['excitations']], events.rf_block_ids)
+    np.testing.assert_array_equal([r['adc_block_id'] for r in slab['excitations']], events.block_ids)
+    require(all(r['rf_frequency_hz'] == 0. and 0 < r['nominal_on_resonance_flip_rad'] <= .12
+                for r in slab['excitations']), 'Volume requires centred small-tip slab excitation')
+    width = slab['small_tip_half_power_width_m']
+    require(np.isfinite(width) and 0 < width <= grid['encoded_fov_m'][2],
+            'RF spectral width exceeds encoded partition extent')
+    # This is an extent check, not an assurance of zero aliasing or ideal RF.
+    require(np.all(2*(np.abs(frame.T) @ SHARED_HALF_EXTENT_M) <= np.asarray(grid['encoded_fov_m'])+1e-12),
+            'Volume FOV does not cover the fixed water phantom extent')
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == ctx['execution_sha256'],
+            'Volume execution changed during RF audit')
+    slab.update(execution_sha256=ctx['execution_sha256'],
+                geometry_scope='centred RF slab; spectral estimate only, not measured Bloch width')
+    return ctx, events, slab
+
+
+def compare_volume_labels(events, partitions, slices):
+    """Independent Koma PAR/SLC rows, in the same chronological ADC order."""
+    n = len(events.block_ids)
+    for table, key in ((partitions, 'PAR'), (slices, 'SLC')):
+        a = np.asarray(table)
+        require(a.shape == (n, 2) and a.dtype.kind in 'iuf' and np.all(np.isfinite(a)),
+                'Invalid Koma '+key+' table')
+        expected = events.labels.get(key, np.zeros(n, dtype=int))
+        np.testing.assert_array_equal(a[:, 0], events.block_ids)
+        np.testing.assert_array_equal(a[:, 1], expected, err_msg='Koma '+key+' label mismatch')
+
+
+def _volume_worker_data(ctx, events, directory, info):
+    """Re-read and compare actual worker bytes, no synthetic k or phase."""
+    from common.acquisition_data import validate_acquisition, volume_grid_context
+    directory = Path(directory)
+    samples = np.loadtxt(directory/'adc_samples.tsv', ndmin=2)
+    adc = np.loadtxt(directory/'adc_events.tsv', ndmin=2)
+    rf = np.loadtxt(directory/'rf_centers.tsv', ndmin=2)
+    errors = compare_interpreters(_execution_reference(events), samples, adc, rf, info['duration_s'])
+    compare_volume_labels(events, np.loadtxt(directory/'adc_partitions.tsv', ndmin=2),
+                          np.loadtxt(directory/'adc_slices.tsv', ndmin=2))
+    require(info['execution_sha256'] == ctx['execution_sha256'] and info['phantom'] == SHARED_PHANTOM_NAME,
+            'Volume worker provenance mismatch')
+    phantom = summarize_shared_phantom(np.loadtxt(directory/'phantom_spins.tsv', ndmin=2), info['spins'])
+    frame = np.asarray(volume_grid_context(ctx)['logical_to_scanner'], dtype=float)
+    a = koma_acquisition_data(ctx, frame, samples, adc, events, geometry_scope=VOLUME_GEOMETRY_SCOPE)
+    validate_acquisition(a, ctx)
+    return a, errors, phantom
+
+
+def _volume_files(directory):
+    directory = Path(directory)
+    result = {}
+    for name in VOLUME_RAW_FILES:
+        p = directory/name
+        require(p.is_file() and not p.is_symlink(), 'Missing or unsafe volume artifact: '+name)
+        with p.open('rb') as f:
+            result[name] = hashlib.file_digest(f, 'sha256').hexdigest()
+    return result
+
+
+def _volume_worker_info(directory):
+    rows = (Path(directory)/'koma_info.txt').read_text(encoding='utf-8').splitlines()
+    require(len(rows) == 5, 'Invalid volume worker info')
+    return dict(execution_sha256=rows[0], spins=int(rows[1]), threads=int(rows[2]),
+                duration_s=float(rows[3]), phantom=rows[4])
+
+
+def acquire_volume(execution, raw_directory, *, stop_path=None, timeout_s=900, threads=2):
+    """Run one signed native 3D execution and atomically publish offline raw data.
+
+    This is not a task scheduler, does not create a Snapshot, and never invokes
+    scanner hardware. Uses the fixed water phantom and actual 3D ADC trajectory.
+    """
+    from .mrd import write_mrd
+    from common.koma_preview import available_cpu_count, MAX_PREVIEW_TIMEOUT_S
+    validate_worker_options(timeout_s, threads)
+    require(threads <= available_cpu_count() and timeout_s <= MAX_PREVIEW_TIMEOUT_S,
+            'Volume runtime request exceeds CPU preview limits')
+    source, raw = Path(execution).absolute(), Path(raw_directory).absolute()
+    require(raw.is_dir() and not raw.is_symlink() and not any(raw.iterdir()),
+            'Volume raw directory must be existing, empty and regular')
+    ctx, events, slab = audit_volume_preview(source)
+    require(stop_path is None or not Path(stop_path).exists(), 'Koma acquisition cancelled')
+    with tempfile.TemporaryDirectory(prefix='.koma-volume-', dir=raw.parent) as tmp:
+        out = Path(tmp)/'rawdata'; out.mkdir()
+        try:
+            info = run_koma(source, out, ctx['execution_sha256'], stop_path=stop_path,
+                            timeout_s=timeout_s, threads=threads, sampling=VOLUME_SAMPLING)
+        except Exception as exc:
+            try:
+                saved = preserve_worker_log(out, raw.parent)
+                if saved is not None:
+                    exc.add_note(f'Koma worker log: {saved}')
+            except OSError as log_exc:
+                exc.add_note(f'Could not retain Koma worker log: {log_exc}')
+            raise
+        require(info == _volume_worker_info(out) and info['threads'] == threads, 'Volume worker info mismatch')
+        a, errors, phantom = _volume_worker_data(ctx, events, out, info)
+        mrd = write_mrd(out/'acquisition.mrd', ctx, a, events=events)
+        files = _volume_files(out)
+        require(mrd['sha256'] == files['acquisition.mrd'], 'Volume MRD bytes changed')
+        report = dict(schema_version=1, status='acquired_offline_volume', backend='koma',
+            execution_sha256=ctx['execution_sha256'], acquisition='not_authorized', hardware='not_checked',
+            julia_version='1.13.4', koma_version='0.15.0',
+            runtime_request=dict(sampling=VOLUME_SAMPLING, threads=threads, timeout_s=timeout_s),
+            worker=info, slab_geometry=slab, phantom=phantom, interpreter_comparison=errors,
+            files_sha256=files, mrd=mrd)
+        (out/'acquisition.json').write_text(json.dumps(report, indent=2, allow_nan=False)+'\n', encoding='utf-8')
+        require(hashlib.sha256(source.read_bytes()).hexdigest() == ctx['execution_sha256'], 'Volume execution changed')
+        require(stop_path is None or not Path(stop_path).exists(), 'Koma acquisition cancelled')
+        require(raw.is_dir() and not raw.is_symlink() and not any(raw.iterdir()), 'Volume raw directory changed')
+        out.replace(raw)
+    return report
+
+
+def verify_volume_bundle(execution, raw_directory, ctx, events, report):
+    """Re-audit the Koma bundle before reconstruction, not just its JSON claims."""
+    raw = Path(raw_directory)
+    require(raw.is_dir() and not raw.is_symlink(), 'Unsafe volume raw directory')
+    p = raw/'acquisition.json'
+    require(p.is_file() and not p.is_symlink() and json.loads(p.read_text(encoding='utf-8')) == report,
+            'Volume acquisition report changed')
+    require(report.get('schema_version') == 1 and report.get('status') == 'acquired_offline_volume'
+            and report.get('backend') == 'koma' and report.get('acquisition') == 'not_authorized'
+            and report.get('hardware') == 'not_checked' and report.get('julia_version') == '1.13.4'
+            and report.get('koma_version') == '0.15.0' and report.get('execution_sha256') == ctx['execution_sha256'],
+            'Invalid Koma volume report')
+    require(_volume_files(raw) == report['files_sha256'] and report['mrd']['sha256'] == report['files_sha256']['acquisition.mrd'],
+            'Volume raw artifact hash mismatch')
+    actual_ctx, _, slab = audit_volume_preview(execution)
+    require(actual_ctx == ctx and slab == report['slab_geometry'], 'Volume slab audit mismatch')
+    info = _volume_worker_info(raw)
+    runtime = report['runtime_request']
+    validate_worker_options(runtime['timeout_s'], runtime['threads'])
+    require(runtime['sampling'] == VOLUME_SAMPLING and info['threads'] == runtime['threads']
+            and info == report['worker'], 'Volume worker request mismatch')
+    a, errors, phantom = _volume_worker_data(ctx, events, raw, info)
+    require(errors == report['interpreter_comparison'] and phantom == report['phantom'],
+            'Volume acquisition audit mismatch')
+    require(_volume_files(raw) == report['files_sha256'], 'Volume raw data changed during audit')
+    return a
