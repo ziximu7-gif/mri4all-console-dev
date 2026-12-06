@@ -313,3 +313,201 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+
+# Phase 4.4a: independent full-volume Cartesian grid admission primitive.
+# This is deliberately separate from the existing 2D and Localizer gates.
+VOLUME_GRID_PROFILE = 'single_volume_cartesian_v1'
+VOLUME_PROFILE_DEFINITION = 'MRI4ALLVolumeProfile'
+VOLUME_GRID_ATOL = 2e-4  # dimensionless k * encoded FOV, for this new profile
+VOLUME_TIME_ATOL_S = 1e-9
+
+
+def audit_cartesian_volume_grid(*, counts, labels, k_scanner, sample_times_s,
+                                encoded_matrix, encoded_fov_m, dwell_s):
+    """Audit one full 3D Cartesian grid, in chronological ADC order.
+
+    This is a grid audit, NOT a GRE/RF/slab/hardware/queue authorization.
+    The caller supplies real ADC samples from the sequence interpreter. k is
+    [readout*sample, scanner xyz] in cycles/m; time is in seconds; counts and
+    each label are per readout. Only a single unaccelerated volume with an
+    exact proper signed scanner-axis frame is supported at this stage.
+
+    LIN -> k1, PAR -> k2, both zero-based; other labels must be neutral.
+    The returned order indexes chronological readouts in [PAR,LIN] order.
+    Neither the original arrays nor the physical trajectory is changed.
+    """
+    from collections.abc import Mapping
+    import numpy as np
+
+    def need(ok, message):
+        if not ok:
+            raise ValueError('3D Cartesian grid: ' + message)
+
+    def numeric(value, shape, name):
+        a = np.asarray(value)
+        need(a.shape == shape and a.dtype.kind in 'iuf'
+             and np.isfinite(a).all(), 'invalid ' + name)
+        return a
+
+    def integers(value, shape, lo, hi, name):
+        a = numeric(value, shape, name)
+        need(np.all(a == np.floor(a)) and np.all(a >= lo) and np.all(a <= hi),
+             'invalid integer ' + name)
+        return a.astype(np.int64)
+
+    matrix = integers(encoded_matrix, (3,), 2, 65535, 'encoded matrix')
+    nx, ny, nz = map(int, matrix)
+    fov = numeric(encoded_fov_m, (3,), 'encoded FOV').astype(float)
+    need(np.isfinite(fov).all() and np.all(fov > 0), 'encoded FOV must be finite and positive')
+    dwell = float(numeric(dwell_s, (), 'dwell'))
+    need(np.isfinite(dwell) and dwell > 0, 'dwell must be finite and positive')
+    nread = ny * nz
+    total = nread * nx
+    ns = integers(counts, (nread,), nx, nx, 'ADC counts')
+    need(isinstance(labels, Mapping) and {'LIN', 'PAR'} <= set(labels),
+         'explicit LIN and PAR labels required')
+    lin = integers(labels['LIN'], (nread,), 0, ny - 1, 'LIN')
+    par = integers(labels['PAR'], (nread,), 0, nz - 1, 'PAR')
+    for key, value in labels.items():
+        need(isinstance(key, str), 'invalid label name')
+        if key not in ('LIN', 'PAR'):
+            # bool flags are allowed only if all false. Do not silently drop
+            # a second slice, echo, repetition, segment or active ADC flag.
+            a = np.asarray(value)
+            need(a.shape == (nread,) and a.dtype.kind in 'biuf'
+                 and np.isfinite(a).all() and np.all(a == 0),
+                 'non-neutral or malformed label: ' + key)
+    flat = par * ny + lin
+    order = np.argsort(flat, kind='stable')
+    need(np.array_equal(flat[order], np.arange(nread, dtype=np.int64)),
+         'missing or duplicate (PAR, LIN) encoding pair')
+
+    k = numeric(k_scanner, (total, 3), 'scanner trajectory').astype(float, copy=False)
+    times = numeric(sample_times_s, (total,), 'ADC sample times').astype(float, copy=False)
+    need(np.isfinite(times).all() and np.isfinite(k).all() and times[0] >= 0
+         and np.all(np.diff(times) > 0), 'invalid ADC samples or chronology')
+    kr = k.reshape(nread, nx, 3)
+    tr = times.reshape(nread, nx)
+    need(np.allclose(np.diff(tr, axis=1), dwell, rtol=0, atol=VOLUME_TIME_ATOL_S),
+         'sample intervals do not match ADC dwell')
+
+    # Infer signed native axes from actual sample/line/partition increments.
+    # The entire unsnapped trajectory must subsequently agree with this frame;
+    # picking the dominant axis alone never grants acceptance.
+    def signed_axis(delta):
+        need(np.isfinite(delta).all() and np.max(np.abs(delta)) > 0,
+             'missing physical encoding axis')
+        axis = int(np.argmax(np.abs(delta)))
+        result = np.zeros(3, dtype=np.int64)
+        result[axis] = 1 if delta[axis] > 0 else -1
+        return result
+
+    first = order[0]
+    with np.errstate(over='ignore', invalid='ignore'):
+        read = signed_axis(kr[first, -1] - kr[first, 0])
+        phase = signed_axis(kr[order[1], 0] - kr[first, 0])
+        part = signed_axis(kr[order[ny], 0] - kr[first, 0])
+        frame = np.column_stack((read, phase, part))
+        need(np.array_equal(frame.T @ frame, np.eye(3))
+             and round(float(np.linalg.det(frame))) == 1,
+             'encoding frame must be proper signed orthogonal scanner axes')
+        normalized = (kr @ frame) * fov
+    need(np.isfinite(normalized).all(), 'nonfinite normalized trajectory')
+    expected_read = np.arange(nx, dtype=float) - nx//2
+    expected_phase = lin.astype(float) - ny//2
+    expected_part = par.astype(float) - nz//2
+    errors = [float(np.max(np.abs(normalized[:, :, 0] - expected_read[None, :]))),
+              float(np.max(np.abs(normalized[:, :, 1] - expected_phase[:, None]))),
+              float(np.max(np.abs(normalized[:, :, 2] - expected_part[:, None])))]
+    need(max(errors) <= VOLUME_GRID_ATOL,
+         'physical ADC samples disagree with full LIN/PAR Cartesian grid: ' + str(errors))
+    return dict(schema_version=1, profile=VOLUME_GRID_PROFILE,
+                status='passed_volume_grid_only', acquisition='not_authorized',
+                hardware='not_checked', encoded_matrix=matrix.tolist(),
+                encoded_fov_m=fov.tolist(), logical_to_scanner=frame.tolist(),
+                kspace_center_indices=[nx//2, ny//2, nz//2],
+                readout_count=int(ns.size), samples=total, dwell_s=dwell,
+                max_error_normalized=errors, readout_order=order.tolist())
+
+
+def audit_cartesian_volume_file(path):
+    """Read an actual final Pulseq file through the existing native reader.
+
+    This small adapter uses PyPulseq's own ADC label evolution and integrated
+    physical trajectory, not a second serialized-event parser. It is an
+    offline grid check only, intentionally not installed as a library/queue
+    gate. A future GRE admission must add the existing dual-reader, RF, timing,
+    receiver and provenance checks before permitting execution.
+    """
+    import hashlib
+    from pathlib import Path
+    import numpy as np
+    from sequence_backend.registry import read_bytes
+    from sequence_backend.slice_position import _read_sequence
+
+    def need(ok, message):
+        if not ok:
+            raise ValueError('3D Cartesian file: ' + message)
+
+    path = Path(path)
+    need(path.is_file() and not path.is_symlink(), 'unsafe execution path')
+    before = read_bytes(path)
+    seq = _read_sequence(path, template=False)
+    definitions = seq.definitions
+    need(definitions.get(VOLUME_PROFILE_DEFINITION) == VOLUME_GRID_PROFILE,
+         'explicit single-volume profile required')
+    need('MRI4ALLLocalizerProfile' not in definitions and
+         'MRI4ALLFOVCenterScannerM' not in definitions,
+         'grouped or positioned file not in the native volume grid profile')
+    need(all(name in definitions for name in ('EncodedMatrix', 'ReconMatrix', 'EncodedFOV', 'FOV')),
+         'explicit encoded/reconstruction dimensions required')
+    # First native file profile has identical encoded/recon spaces. The pure
+    # grid checker itself has no reconstruction-space assumption.
+    need(np.array_equal(np.asarray(definitions['EncodedMatrix']), np.asarray(definitions['ReconMatrix']))
+         and np.array_equal(np.asarray(definitions['EncodedFOV']), np.asarray(definitions['FOV']))
+         and ('ReconFOV' not in definitions or
+              np.array_equal(np.asarray(definitions['ReconFOV']), np.asarray(definitions['FOV']))),
+         'oversampling or conflicting reconstruction definitions not enabled')
+    need(seq.check_timing()[0], 'native sequence timing check failed')
+    counts, dwells = [], []
+    for bid in seq.block_events:
+        block = seq.get_block(bid)
+        rf = block.rf
+        if rf is not None:
+            need(float(rf.freq_offset) == 0.0 and float(getattr(rf, 'freq_ppm', 0.0)) == 0.0
+                 and np.isfinite(float(rf.phase_offset)), 'nonzero RF carrier or invalid RF phase not enabled')
+        adc = block.adc
+        if adc is not None:
+            need(float(adc.freq_offset) == 0.0 and float(getattr(adc, 'freq_ppm', 0.0)) == 0.0
+                 and float(getattr(adc, 'phase_ppm', 0.0)) == 0.0
+                 and np.isfinite(float(adc.phase_offset)),
+                 'nonzero ADC carrier or invalid phase not enabled for native volume grid')
+            # Only scalar receiver phase is covered by this initial profile.
+            phase_shape = getattr(adc, 'phase_modulation', None)
+            need(phase_shape is None or np.size(phase_shape) == 0 or np.all(np.asarray(phase_shape) == 0),
+                 'ADC phase modulation not enabled')
+            counts.append(adc.num_samples)
+            dwells.append(adc.dwell)
+    need(bool(dwells) and np.isfinite(dwells).all() and min(dwells) > 0
+         and np.allclose(dwells, dwells[0], rtol=0, atol=VOLUME_TIME_ATOL_S),
+         'missing or nonuniform ADC dwell')
+    labels = seq.evaluate_labels(evolution='adc')
+    k_adc, _, excitation, refocusing, times = seq.calculate_kspace()
+    result = audit_cartesian_volume_grid(counts=counts, labels=labels,
+                    k_scanner=np.asarray(k_adc).T, sample_times_s=times,
+                    encoded_matrix=definitions['EncodedMatrix'],
+                    encoded_fov_m=definitions['EncodedFOV'], dwell_s=dwells[0])
+    # Require one excitation before each readout and no refocusing. This is
+    # a limited GRE-shaped chronology check, not a full RF/slab audit.
+    excitation = np.asarray(excitation, dtype=float)
+    need(excitation.shape == (result['readout_count'],) and np.isfinite(excitation).all()
+         and np.size(refocusing) == 0, 'expected one excitation per readout without refocusing')
+    t = np.asarray(times).reshape(result['readout_count'], result['encoded_matrix'][0])
+    need(np.all(excitation < t[:, 0]) and np.all(excitation[1:] > t[:-1, -1]),
+         'RF/ADC chronology does not match one excitation per readout')
+    need(read_bytes(path) == before, 'execution file changed during audit')
+    result.update(source_sha256=hashlib.sha256(before).hexdigest(),
+                  recon_matrix=list(result['encoded_matrix']),
+                  recon_fov_m=list(result['encoded_fov_m']))
+    return result
