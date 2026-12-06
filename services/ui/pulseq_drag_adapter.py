@@ -14,17 +14,21 @@ from PyQt5.QtCore import QObject, QEvent, QPointF, Qt
 from PyQt5.QtWidgets import QWidget
 
 from services.ui.pulseq_pose_drag import (Camera, axis_gesture, nearest_handle,
-    plane_gesture, plane_handles, trackball_gesture)
+    plane_gesture, plane_handles, trackball_gesture, resize_face_specs,
+    plane_resize_handles, plane_resize_gesture, volume_resize_gesture)
 
 log = logging.getLogger(__name__)
 
 
 class _DragFilter(QObject):
-    def __init__(self, surface, *, begin, propose, end, error):
+    def __init__(self, surface, *, begin, propose, end, error, resize=None, resize_width=False):
         super().__init__(surface)
         self.surface = surface
         self._begin = begin
         self._propose = propose
+        self._resize = resize
+        self.resize_width = bool(resize_width)
+        self.resize_mode = False
         self._end = end
         self._error = error
         self.enabled = False
@@ -40,6 +44,20 @@ class _DragFilter(QObject):
         if not enabled:
             self.finish()
         self._visibility(enabled)
+
+    def set_resize_mode(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self.resize_mode:
+            return
+        if enabled and self._resize is None:
+            raise ValueError('Resize callback is not attached')
+        if self._gesture is not None:
+            raise ValueError('Finish the active drag before changing mode')
+        self.resize_mode = enabled
+        self._mode_changed()
+
+    def _mode_changed(self):
+        pass
 
     def finish(self):
         if self._gesture is None:
@@ -61,8 +79,11 @@ class _DragFilter(QObject):
     def _move(self, xy):
         if self._gesture is not None:
             try:
-                center, frame = self._gesture(xy)
-                self._propose(center,frame)
+                result = self._gesture(xy)
+                if self.resize_mode:
+                    self._resize(result)
+                else:
+                    self._propose(*result)
             except Exception as exc:
                 # The last accepted physical pose stays on screen. Never
                 # propagate an exception out of a Qt input callback.
@@ -128,7 +149,10 @@ class PlaneDragAdapter(_DragFilter):
         # acquired image range; existing manual pan/zoom remains available.
         self.viewbox.disableAutoRange()
         self.markers = {}
-        for name,symbol,color in (('translate','s','#ffe04b'),('rotate','o','#ffab40')):
+        specs = [('translate','s','#ffe04b'),('rotate','o','#ffab40')]
+        if self._resize is not None:
+            specs.extend((name,'d','#55d9e8') for name,_,_ in resize_face_specs(include_width=self.resize_width))
+        for name,symbol,color in specs:
             marker = pg.ScatterPlotItem(size=13,pxMode=True,symbol=symbol,
                                         pen=pg.mkPen(color,width=2),brush=pg.mkBrush(20,20,20,180))
             marker.setZValue(100)
@@ -139,14 +163,19 @@ class PlaneDragAdapter(_DragFilter):
 
     def show_geometry(self, geometry):
         self.geometry = geometry
-        self.positions = plane_handles(geometry,self.plane)
+        self.positions = (plane_resize_handles(geometry,self.plane,include_width=self.resize_width) if self.resize_mode
+                          else plane_handles(geometry,self.plane))
         for name,position in self.positions.items():
             self.markers[name].setData(x=[float(position[0])],y=[float(position[1])])
         self._visibility(self.enabled)
 
+    def _mode_changed(self):
+        if self.geometry is not None:
+            self.show_geometry(self.geometry)
+
     def _visibility(self, enabled):
-        for marker in self.markers.values():
-            marker.setVisible(enabled and self.geometry is not None)
+        for name, marker in self.markers.items():
+            marker.setVisible(enabled and self.geometry is not None and name in self.positions)
 
     def _screen(self, xy):
         scene = self.viewbox.mapViewToScene(QPointF(float(xy[0]),float(xy[1])))
@@ -172,7 +201,11 @@ class PlaneDragAdapter(_DragFilter):
                                  self._image(xy+[0.,1.])-start))
         if not np.all(np.isfinite(basis)) or abs(np.linalg.det(basis))<=1e-18:
             raise ValueError('Singular Localizer image mapping')
-        gesture = plane_gesture(self.geometry,self.plane,handle,start)
+        if self.resize_mode:
+            index,sign = {name:(i,sgn) for name,i,sgn in resize_face_specs(include_width=self.resize_width)}[handle]
+            gesture = plane_resize_gesture(self.geometry,self.plane,index,sign,start,include_width=self.resize_width)
+        else:
+            gesture = plane_gesture(self.geometry,self.plane,handle,start)
         return lambda current:gesture(start+basis @ (current-xy))
 
 
@@ -216,6 +249,12 @@ class VolumeDragAdapter(_DragFilter):
     def show_geometry(self, geometry):
         self.geometry = geometry
 
+    def _mode_changed(self):
+        if self.resize_width:
+            self.widget.set_imported_resize_enabled(self.resize_mode,include_width=True)
+        else:
+            self.widget.set_imported_resize_enabled(self.resize_mode)
+
     def _visibility(self, enabled):
         self.widget.set_imported_drag_enabled(enabled)
 
@@ -225,6 +264,10 @@ class VolumeDragAdapter(_DragFilter):
                 return camera.project(point)
             except ValueError:
                 return None
+        if self.resize_mode:
+            permitted = {key for key,axis,_ in self.widget.FOV_FACE_HANDLE_SPECS if axis in range(3 if self.resize_width else 2)}
+            return {key:projected(value) for key,value in self.widget.fov_face_handle_positions_scanner_m.items()
+                    if key in permitted}
         # Arrows win an exact tie. Neither face handles nor Shim are hit.
         positions = {key:projected(value) for key,value in
                      self.widget._fov_move_positions_scanner_m.items()}
@@ -238,6 +281,10 @@ class VolumeDragAdapter(_DragFilter):
 
     def make_gesture(self, handle, xy):
         camera = camera_from_view(self.surface)
+        if self.resize_mode:
+            faces = {key:(axis,sign) for key,axis,sign in self.widget.FOV_FACE_HANDLE_SPECS if axis in range(3 if self.resize_width else 2)}
+            index,sign = faces[handle]
+            return volume_resize_gesture(self.geometry,camera,index,sign,xy,include_width=self.resize_width)
         if handle in ('move_x','move_y','move_z'):
             return axis_gesture(self.geometry,camera,'xyz'.index(handle[-1]),xy)
         if handle.startswith('corner_'):

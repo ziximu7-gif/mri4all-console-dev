@@ -22,6 +22,21 @@ from sequence_backend import inplane_scaling as scale
 PROFILE = 'imported_selective_2d_inplane_plan_v2'
 PREVIEW_STATUS = 'compiled_size_pose_preview_only'
 TARGET_KEYS = {'center_scanner_m', 'logical_to_scanner', 'read_phase_fov_m'}
+RF_WIDTH_KEY = 'target_rf_width_m'
+
+def valid_target_keys(target):
+    return isinstance(target,dict) and set(target) in (TARGET_KEYS,TARGET_KEYS|{RF_WIDTH_KEY})
+
+def can_resize_rf_width(source):
+    """Conservative UI hint: original centre must be exactly zero.
+
+    The compiler also checks every RF carrier, including ppm.
+    """
+    c=np.asarray(source.get('source_center_scanner_m'))
+    return c.shape==(3,) and c.dtype.kind in 'iuf' and np.array_equal(c,np.zeros(3))
+
+def prescribed_rf_width(plan):
+    return float(plan['target'].get(RF_WIDTH_KEY,plan['source']['rf_half_power_width_m']))
 
 
 def require(condition, message):
@@ -42,15 +57,24 @@ def _rotation(value):
     return r.astype(float)
 
 
-def dimensions(source, target_read_phase_m):
-    """Derived encoded extent; matrix, oversampling and third axis are locked."""
-    return scale.prescribe_scale(source, source['source_logical_to_scanner'],
-                                target_read_phase_m)
+def dimensions(source, target_read_phase_m, *, target_rf_width_m=None):
+    """Third encoded/recon extent is locked, independent of RF width."""
+    kwargs={}
+    if target_rf_width_m is not None:
+        require(can_resize_rf_width(source), 'RF width scaling requires a centred native slice')
+        kwargs=dict(source_rf_width_m=source['rf_half_power_width_m'],target_rf_width_m=target_rf_width_m)
+    return scale.prescribe_scale(source,source['source_logical_to_scanner'],target_read_phase_m,**kwargs)
+
+def plan_dimensions(plan):
+    t=plan['target']
+    if RF_WIDTH_KEY in t:
+        scale._width(t[RF_WIDTH_KEY],'target RF spectral width')
+    return dimensions(plan['source'],t['read_phase_fov_m'],target_rf_width_m=t.get(RF_WIDTH_KEY))
 
 
-def _target(source, binding, *, center_m, frame, target_read_phase_m):
+def _target(source, binding, *, center_m, frame, target_read_phase_m, target_rf_width_m=None):
     from common import pulseq_planning as planning
-    spec = dimensions(source, target_read_phase_m)
+    spec = dimensions(source, target_read_phase_m,target_rf_width_m=target_rf_width_m)
     # This is ONLY a geometric view for the existing centre/rotation guard.
     # Do not change the stored source, hashes, or original source description.
     geometry_view = dict(source, recon_fov_m=list(spec.target_recon_fov_m),
@@ -59,7 +83,10 @@ def _target(source, binding, *, center_m, frame, target_read_phase_m):
     # Use the same unchanged-frame convention as the existing rigid compiler.
     if np.allclose(target['logical_to_scanner'], spec.frame, rtol=0, atol=1e-10):
         target = planning._target(geometry_view, binding, center_m, spec.frame)
-    return dict(target, read_phase_fov_m=list(spec.target_recon_fov_m[:2]))
+    result=dict(target,read_phase_fov_m=list(spec.target_recon_fov_m[:2]))
+    if spec.target_rf_width_m is not None:
+        result[RF_WIDTH_KEY]=spec.target_rf_width_m
+    return result
 
 
 def validate_size_plan(plan, source, reference):
@@ -73,14 +100,16 @@ def validate_size_plan(plan, source, reference):
     binding = planning.reference_binding(reference)
     require(plan['reference'] == binding, 'Size planning reference has changed')
     target = plan['target']
-    require(isinstance(target, dict) and set(target) == TARGET_KEYS,
-            'Only centre, frame and read/phase FOV may change')
+    require(valid_target_keys(target), 'Only centre, frame, read/phase FOV and explicit RF width may change')
+    if RF_WIDTH_KEY in target:
+        scale._width(target[RF_WIDTH_KEY],'target RF spectral width')
     return _target(source, binding, center_m=target['center_scanner_m'],
-                   frame=target['logical_to_scanner'], target_read_phase_m=target['read_phase_fov_m'])
+                   frame=target['logical_to_scanner'], target_read_phase_m=target['read_phase_fov_m'],
+                   target_rf_width_m=target.get(RF_WIDTH_KEY))
 
 
 def create_size_plan(rigid_plan, source, reference, *, target_read_phase_m,
-                     center_m=None, frame=None):
+                     center_m=None, frame=None, target_rf_width_m=None):
     """Convert a verified v1 plan, not an already resized/positioned source."""
     from common import pulseq_planning as planning
     pose = planning.validate_plan(rigid_plan, source, reference)
@@ -88,24 +117,25 @@ def create_size_plan(rigid_plan, source, reference, *, target_read_phase_m,
     target = _target(source, binding,
                      center_m=pose['center_scanner_m'] if center_m is None else center_m,
                      frame=pose['logical_to_scanner'] if frame is None else frame,
-                     target_read_phase_m=target_read_phase_m)
+                     target_read_phase_m=target_read_phase_m,target_rf_width_m=target_rf_width_m)
     return dict(schema_version=2, profile=PROFILE, source=deepcopy(source),
                 reference=deepcopy(binding), target=target)
 
 
 def update_size_plan(plan, source, reference, *, target_read_phase_m=None,
-                     center_m=None, frame=None):
+                     center_m=None, frame=None,target_rf_width_m=None):
     old = validate_size_plan(plan, source, reference)
     target = _target(source, plan['reference'],
                      center_m=old['center_scanner_m'] if center_m is None else center_m,
                      frame=old['logical_to_scanner'] if frame is None else frame,
-                     target_read_phase_m=old['read_phase_fov_m'] if target_read_phase_m is None else target_read_phase_m)
+                     target_read_phase_m=old['read_phase_fov_m'] if target_read_phase_m is None else target_read_phase_m,
+                     target_rf_width_m=old.get(RF_WIDTH_KEY) if target_rf_width_m is None else target_rf_width_m)
     return dict(deepcopy(plan), target=target)
 
 
 def compiler_geometry(plan):
     from common.geometry import ScanGeometry
-    spec = dimensions(plan['source'], plan['target']['read_phase_fov_m'])
+    spec = plan_dimensions(plan)
     return ScanGeometry(np.asarray(plan['target']['center_scanner_m'],dtype=float),
                         np.asarray(spec.target_recon_fov_m,dtype=float),
                         _rotation(plan['target']['logical_to_scanner']))
@@ -115,7 +145,7 @@ def display_geometry(plan):
     from common.geometry import ScanGeometry
     g = compiler_geometry(plan)
     fov = g.fov_local_m.copy()
-    width = float(plan['source']['rf_half_power_width_m'])
+    width = prescribed_rf_width(plan)
     require(np.isfinite(width) and width > 0, 'Invalid source RF spectral width')
     fov[2] = width
     return ScanGeometry(g.center_scanner_m, fov, g.rotation_local_to_scanner)
@@ -192,6 +222,8 @@ def verify_composed_kspace(original, final, spec, target_frame):
     error = np.max(np.abs(new-expected),axis=1)
     old_norm = old*np.asarray(spec.source_encoded_fov_m)[:,None]
     new_norm = new*np.asarray(spec.target_encoded_fov_m)[:,None]
+    # The normal encoded extent stays fixed. Its residual k moment scales.
+    old_norm[2] *= spec.logical_scale[2]
     normalized = np.max(np.abs(new_norm-old_norm),axis=1)
     # Native-axis scaling keeps the c1a componentwise comparison. Oblique
     # serialization mixes scanner axes: even a zero ideal logical component
@@ -231,6 +263,23 @@ def _check_width(source, actual, *, rotated):
     require(np.isfinite(expected) and expected>0 and np.isfinite(actual) and actual>0
             and abs(actual-expected)<=bound, 'Composed RF spectral width changed')
     return actual
+
+
+def verify_width_chain(source,spec,scaling_report,actual,*,rotated):
+    """Reuse c2a native-width and existing rigid-width audits independently."""
+    width_requested=spec.target_rf_width_m is not None
+    require(scaling_report['status']==('compiled_selective_geometry_preview_only' if width_requested else 'compiled_inplane_preview_only'),
+            'Invalid intermediate scaling status')
+    if width_requested:
+        require(scaling_report.get('source_rf_width_m')==spec.source_rf_width_m
+                and scaling_report.get('target_rf_width_m')==spec.target_rf_width_m,
+                'RF width provenance differs from prescription')
+        intermediate=scale.verify_rf_width(spec,scaling_report['rf_half_power_width_m'])
+        return _check_width(dict(rf_half_power_width_m=intermediate),actual,rotated=rotated)
+    require(not {'source_rf_width_m','target_rf_width_m'} & set(scaling_report),
+            'Unexpected RF width provenance on an in-plane-only plan')
+    _check_width(source,scaling_report['rf_half_power_width_m'],rotated=False)
+    return _check_width(source,actual,rotated=rotated)
 
 
 @dataclass(frozen=True)
@@ -273,19 +322,19 @@ def compile_size_plan(folder, plan, *, exam_id, expected_revision, limits):
     reference=planning.resolve_bound_reference(plan.get('reference'),completed_root,exam_id)
     target=validate_size_plan(plan,source,reference)
     plan=dict(deepcopy(plan),target=target)
-    spec=dimensions(source,target['read_phase_fov_m']); geometry=compiler_geometry(plan)
+    spec=plan_dimensions(plan); geometry=compiler_geometry(plan)
     _, active=compiler._read_draft(folder,**args)
     directory, original=compiler._original_snapshot(folder,active)
     require(original['template_id']==source['template_id'] and original['execution_sha256']==source['execution_sha256']
             and original['protocol_id']==source['protocol_id'] and original['parameters_s']==source['parameters_s'],
             'Original snapshot identity changed')
-    scaled=scale.compile_inplane_preview(directory,target['read_phase_fov_m'],limits=limits)
+    width_kwargs=({'target_rf_width_m':spec.target_rf_width_m} if spec.target_rf_width_m is not None else {})
+    scaled=scale.compile_inplane_preview(directory,target['read_phase_fov_m'],limits=limits,**width_kwargs)
     scaled_hash=_sha(scaled.template_bytes); scaled_exec_hash=_sha(scaled.execution_bytes)
     require(scaled.report['source_template_sha256']==source['template_id']
             and scaled.report['source_execution_sha256']==source['execution_sha256']
             and scaled.report['derived_template_sha256']==scaled_hash
             and scaled.report['execution_sha256']==scaled_exec_hash
-            and scaled.report['status']=='compiled_inplane_preview_only'
             and scaled.report['acquisition']=='not_authorized' and scaled.report['hardware']=='not_checked',
             'Invalid intermediate scaling provenance')
     old_frame=np.asarray(spec.frame); frame=geometry.rotation_local_to_scanner
@@ -322,7 +371,7 @@ def compile_size_plan(folder, plan, *, exam_id, expected_revision, limits):
                 offset_mm=float(normal @ geometry.center_scanner_m)*1000)
         rf=check_preview_request(snapshot,execution,options)
         require(rf['thickness_scope']==source['thickness_scope'],'RF spectral thickness scope changed')
-        width=_check_width(source,rf['small_tip_half_power_width_m'],rotated=rotated)
+        width=verify_width_chain(source,spec,scaled.report,rf['small_tip_half_power_width_m'],rotated=rotated)
         original_seq=_read_sequence(directory/'execution.seq',template=False)
         final_seq=_read_sequence(execution,template=False)
         require(final_seq.check_timing()[0],'Composed sequence timing failed')

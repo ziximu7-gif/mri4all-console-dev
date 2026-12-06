@@ -15,7 +15,7 @@ from common import planned_task, pulseq_planning as planning
 from sequence_backend import planned_execution as compiler, size_planning as sized
 from sequence_backend import inplane_scaling as scale
 from sequence_backend.slice_position import _read_sequence
-from test_inplane_scaling import real_source, tree_hashes
+from test_inplane_scaling import real_source, centred_rf_source, tree_hashes
 from test_localizer_reference import completed
 
 TILT=np.array([[1.,0.,0.],[0.,.8,-.6],[0.,.6,.8]])
@@ -27,6 +27,13 @@ def digest(raw):
 
 @pytest.fixture
 def actual_draft(real_source,completed,tmp_path,monkeypatch):
+    return _actual_draft(real_source,completed,tmp_path,monkeypatch)
+
+@pytest.fixture
+def centred_draft(centred_rf_source,completed,tmp_path,monkeypatch):
+    return _actual_draft(centred_rf_source,completed,tmp_path,monkeypatch)
+
+def _actual_draft(real_source,completed,tmp_path,monkeypatch):
     from common import task
     from common.constants import mri4all_defs,mri4all_paths
     from common.types import ExamInformation,PatientInformation,SystemInformation
@@ -56,7 +63,7 @@ def opened(d):
 def compile_checked(d,plan,revision,tmp_path):
     before=protected(d)
     result=sized.compile_size_plan(d['folder'],plan,exam_id=d['exam_id'],expected_revision=revision,limits=d['limits'])
-    r=result.report; s=plan['source']; spec=sized.dimensions(s,plan['target']['read_phase_fov_m'])
+    r=result.report; s=plan['source']; spec=sized.plan_dimensions(plan)
     assert r['status']==sized.PREVIEW_STATUS and r['acquisition']=='not_authorized' and r['hardware']=='not_checked'
     assert r['plan']==plan
     assert r['source_template_sha256']==d['snapshot']['template_id']==s['template_id']

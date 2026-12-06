@@ -127,7 +127,7 @@ def _trajectory_record(record, *, composed):
                 'Invalid trajectory comparison errors')
 
 
-def _size_derivation(proof, snapshot, source, materialization, link, spec):
+def _size_derivation(proof, snapshot, source, materialization, link, spec, *, rotated):
     """Check the recorded composition chain, without a second snapshot format."""
     from . import size_planning as sized, inplane_scaling as scale
     v=snapshot['validation']; plan=link['plan']; p=plan['source']
@@ -139,7 +139,7 @@ def _size_derivation(proof, snapshot, source, materialization, link, spec):
     # Intermediate sequence bytes were verified at compilation, not retained.
     stid=scaling['derived_template_sha256']; seid=scaling['execution_sha256']
     require(_sha(stid) and _sha(seid), 'Invalid intermediate sequence identity')
-    require(scaling['schema_version']==1 and scaling['status']=='compiled_inplane_preview_only'
+    require(scaling['schema_version']==1
             and scaling['source_template_sha256']==p['template_id'] and scaling['source_execution_sha256']==p['execution_sha256']
             and scaling['hardware']=='not_checked' and scaling['acquisition']=='not_authorized',
             'Intermediate scale report identity mismatch')
@@ -150,7 +150,7 @@ def _size_derivation(proof, snapshot, source, materialization, link, spec):
             and scaling['logical_to_scanner']==[list(r) for r in spec.frame], 'Intermediate gradient scaling report mismatch')
     require(scaling['thickness_scope']==link['thickness_scope'] and _positive(scaling['rf_half_power_width_m']),
             'Invalid intermediate RF width')
-    sized._check_width(p,scaling['rf_half_power_width_m'],rotated=False)
+    sized.verify_width_chain(p,spec,scaling,link['final_rf_half_power_width_m'],rotated=rotated)
     sized._check_timing(source['validation'],scaling)
     require(composed['schema_version']==2 and composed['status']==sized.PREVIEW_STATUS and composed['plan']==plan
             and composed['source_template_sha256']==p['template_id'] and composed['source_execution_sha256']==p['execution_sha256']
@@ -225,14 +225,16 @@ def validate_linkage(directory, snapshot, materialization):
             and all(_sha(reference[k]) for k in ('execution_sha256','mrd_sha256','geometry_sha256'))
             and isinstance(reference['image_sha256'],list) and len(reference['image_sha256'])==3
             and all(_sha(x) for x in reference['image_sha256']), 'Invalid archived Localizer reference binding')
-    keys={'center_scanner_m','logical_to_scanner'} | ({'read_phase_fov_m'} if sized else set())
-    require(isinstance(target,dict) and set(target)==keys, 'Invalid archived planning target')
     if sized:
         from . import size_planning as size
+        require(size.valid_target_keys(target),'Invalid archived planning target')
         require(p.get('hardware')=='not_checked', 'Invalid original planning source')
-        spec=size.dimensions(p,target['read_phase_fov_m'])
+        spec=size.plan_dimensions(plan)
         size.verify_final_metadata(p,v['metadata'],spec)
         size._check_timing(source['validation'],materialization)
+    else:
+        require(isinstance(target,dict) and set(target)=={'center_scanner_m','logical_to_scanner'},
+                'Invalid archived planning target')
     frame=proper_rotation(target['logical_to_scanner'])
     old=proper_rotation(p['source_logical_to_scanner'])
     # The existing compiler, not this linkage check, verifies physical bounds.
@@ -254,8 +256,7 @@ def validate_linkage(directory, snapshot, materialization):
     d=_json(derivative)
     source_id=source['template_id']
     if sized:
-        size._check_width(p,link['final_rf_half_power_width_m'],rotated=changed)
-        d,source_id=_size_derivation(d,snapshot,source,materialization,link,spec)
+        d,source_id=_size_derivation(d,snapshot,source,materialization,link,spec,rotated=changed)
     require(d['schema_version']==1 and d['operation']==expected_operation
             and d['source_template_sha256']==source_id
             and d['derived_template_sha256']==snapshot['template_id']

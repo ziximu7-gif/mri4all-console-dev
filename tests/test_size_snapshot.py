@@ -127,10 +127,10 @@ def draft(tmp_path,monkeypatch):
         assert origin==original and ps._digest(origin_path/'template.seq')==tid
         p=dict(deepcopy(p),target=sized.validate_size_plan(p,source,reference))
         if state['bad']=='wrong_target': p['target']['center_scanner_m'][0]=.004
-        spec=sized.dimensions(source,p['target']['read_phase_fov_m'])
+        spec=sized.plan_dimensions(p)
         fov=dict(recon=list(spec.target_recon_fov_m),encoded=list(spec.target_encoded_fov_m))
         src_fov=dict(recon=list(spec.source_recon_fov_m),encoded=list(spec.source_encoded_fov_m))
-        native=json.dumps(fov,sort_keys=True).encode(); final=json.dumps(p['target'],sort_keys=True).encode()
+        native=json.dumps(dict(fov,normal_scale=spec.logical_scale[2]),sort_keys=True).encode(); final=json.dumps(p['target'],sort_keys=True).encode()
         st=b'scaled-template:'+native; se=b'scaled-execution:'+native; ft=b'posed-template:'+final; fe=b'posed-execution:'+final
         stid,seid,ftid,feid=map(sha,(st,se,ft,fe))
         peaks={'max_grad_hz_per_m':1234.,'max_slew_hz_per_m_per_s':5678.}
@@ -141,6 +141,11 @@ def draft(tmp_path,monkeypatch):
             logical_to_scanner=[list(r) for r in spec.frame],physical_timing_s=params,duration_s=1.,
             rf_half_power_width_m=.0078,thickness_scope=ps.THICKNESS_SCOPE,source_gradient_peaks=peaks,target_gradient_peaks=peaks,
             offline_limits=vars(limits).copy(),trajectory_comparison=comparison,acquisition='not_authorized',hardware='not_checked')
+        width=source['rf_half_power_width_m']
+        if spec.target_rf_width_m is not None:
+            width=spec.target_rf_width_m
+            middle.update(status='compiled_selective_geometry_preview_only',source_rf_width_m=spec.source_rf_width_m,
+                          target_rf_width_m=width,rf_half_power_width_m=width)
         changed=not np.allclose(p['target']['logical_to_scanner'],spec.frame,rtol=0,atol=1e-10)
         pos=dict(execution_sha256=feid,status=OBLIQUE_STATUS if changed else 'passed_orthogonal_rf_adc_fov',
             hardware='not_checked',center_scanner_m=p['target']['center_scanner_m'],logical_to_scanner=p['target']['logical_to_scanner'])
@@ -152,7 +157,7 @@ def draft(tmp_path,monkeypatch):
             source_template_sha256=stid,derived_template_sha256=ftid,hardware='not_checked',fov_position=dict(pos,execution_sha256='f'*64))
         report=dict(schema_version=2,status=sized.PREVIEW_STATUS,plan=p,source_template_sha256=tid,source_execution_sha256=eid,
             scaled_template_sha256=stid,scaled_execution_sha256=seid,derived_template_sha256=ftid,execution_sha256=feid,
-            target_fov_m=fov,physical_timing_s=params,duration_s=1.,validation=checks,final_rf_half_power_width_m=.0078,
+            target_fov_m=fov,physical_timing_s=params,duration_s=1.,validation=checks,final_rf_half_power_width_m=width,
             thickness_scope=ps.THICKNESS_SCOPE,offline_limits=vars(limits).copy(),final_gradient_peaks=peaks,
             trajectory_comparison=dict(comparison,max_error_logical_cycles_per_m=[0.,0.,0.]),acquisition='not_authorized',hardware='not_checked')
         if state['bad']=='middle': se+=b'changed'
@@ -395,3 +400,38 @@ def test_shared_compiler_rejects_bad_dispatch(draft,tmp_path,bad):
     else: args['limits']=None
     with pytest.raises(ValueError): compiler.compile_plan(d.folder,d.plan,dest,**args)
     assert not dest.exists() and d.state['compiles']==0 and tree(d.folder)==before
+
+
+@pytest.mark.parametrize('width',[.0064,.00975])
+def test_rf_width_commit_reopens_same_original_and_receipt(draft,width):
+    d=draft; original=tree(d.folder/'seq')
+    d.plan=sized.update_size_plan(d.plan,d.source,d.reference,target_rf_width_m=width)
+    first=apply(d); scan=d.reader(d.folder)
+    assert len(scan.other[commit.COMMIT_KEY]['snapshot_files_sha256'])==11
+    assert first['validation']['planning']['final_rf_half_power_width_m']==width
+    rev,plan,ref=sized.open_size_plan(d.folder,exam_id='exam')
+    assert plan==d.plan and plan['target']['target_rf_width_m']==width
+    d.plan=sized.update_size_plan(plan,d.source,ref,target_rf_width_m=width*1.1)
+    second=apply(d)
+    assert second['execution_sha256']!=first['execution_sha256']
+    assert second['validation']['planning']['final_rf_half_power_width_m']==width*1.1
+    assert tree(d.folder/'seq'/ps.SOURCE_DIRECTORY)==original
+    assert not (d.folder/'PREPARED').exists() and d.revision()!=rev
+
+
+@pytest.mark.parametrize('bad',['native_status','source_width','target_width','intermediate_width','final_width','target','scale','null_width'])
+def test_rf_width_snapshot_rejects_mismatched_proof(draft,tmp_path,bad):
+    d=draft; d.plan=sized.update_size_plan(d.plan,d.source,d.reference,target_rf_width_m=.0064)
+    dest=tmp_path/'prepared';prepare(d,dest)
+    v=ps._json(dest/'validation.json');link=v['planning']; proof_path=dest/ps.DERIVATION_FILE;proof=ps._json(proof_path)
+    r=proof['scaling']
+    if bad=='native_status':r['status']='compiled_inplane_preview_only'
+    elif bad=='source_width':r['source_rf_width_m']*=1.1
+    elif bad=='target_width':r['target_rf_width_m']*=1.1
+    elif bad=='intermediate_width':r['rf_half_power_width_m']*=1.1
+    elif bad=='final_width':link['final_rf_half_power_width_m']*=1.1;proof['composition']['final_rf_half_power_width_m']=link['final_rf_half_power_width_m']
+    elif bad=='target':link['plan']['target']['target_rf_width_m']*=1.1;proof['composition']['plan']=link['plan']
+    elif bad=='scale':r['logical_gradient_scale'][2]=1.
+    elif bad=='null_width':link['plan']['target']['target_rf_width_m']=None;proof['composition']['plan']=link['plan']
+    ps._write(proof_path,proof);link['derivation_sha256']=ps._digest(proof_path);ps._write(dest/'validation.json',v)
+    with pytest.raises(ImportRejected): snapshots.read_snapshot(dest)

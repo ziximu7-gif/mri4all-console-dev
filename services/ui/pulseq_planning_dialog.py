@@ -1,8 +1,8 @@
-"""Numeric rigid-pose editor using the existing MRI4ALL physical viewers.
+"""Physical pose and in-plane FOV editor using the existing MRI4ALL viewers.
 
-Phase 4.3e4b3b: isolated modal dialog, numeric and mouse rigid-pose edits,
-physical 2D/3D previews, explicit Apply/Cancel. Native mouse handles never
-attach legacy normalized ROIs or resize controls to the reference images.
+Phase 4.3e4c1c: reuse the same modal dialog, absolute physical geometry,
+mouse adapter and unified commit. RF spectral width is editable on centred sources;
+never attach legacy normalized ROIs to the acquired reference images.
 """
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ import logging
 import numpy as np
 from PyQt5.QtCore import Qt, QThread
 from PyQt5.QtWidgets import (QDialog, QFormLayout, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QSplitter, QVBoxLayout, QWidget)
+    QLabel, QLineEdit, QMessageBox, QPushButton, QSplitter, QVBoxLayout, QWidget,
+    QCheckBox, QScrollArea)
 
-from services.ui.pulseq_planning import PlanningSession, pose_fields, pose_from_fields
+from services.ui.pulseq_planning import (PlanningSession, pose_fields, pose_from_fields,
+    read_phase_fields, size_from_fields, rf_width_from_field)
+from sequence_backend.inplane_scaling import GradientLimits
 from services.ui.pulseq_drag_adapter import PlaneDragAdapter, VolumeDragAdapter
 from services.ui.viewerwidget import ViewerWidget
 from services.ui.planning3dwidget import Planning3DWidget
@@ -68,6 +71,7 @@ class PlanningDialog(QDialog):
         self.session = None
         self._job = None
         self._shown_fields = None
+        self._shown_width_mm = None
         self._dirty = True
         self._rendered = False
         self.viewers = ()
@@ -90,17 +94,33 @@ class PlanningDialog(QDialog):
         controls.setMinimumWidth(255)
         self.center_fields = [QLineEdit() for _ in range(3)]
         self.angle_fields = [QLineEdit() for _ in range(3)]
+        self.size_fields = [QLineEdit() for _ in range(2)]
+        self.width_field = QLineEdit()
+        self.limit_fields = [QLineEdit() for _ in range(2)]
+        self.resize_mode = QCheckBox('Resize FOV (uncheck to move/rotate)')
         for axis, field in zip('XYZ', self.center_fields):
             form.addRow('Centre ' + axis + ' (mm)', field)
         for axis, field in zip('XYZ', self.angle_fields):
             form.addRow('Euler ' + axis + ' (deg)', field)
+        for name, field in zip(('Read FOV (mm)', 'Phase FOV (mm)'), self.size_fields):
+            form.addRow(name, field)
+        form.addRow('RF spectral width (mm)',self.width_field)
+        form.addRow(self.resize_mode)
+        for name, field in zip(('Offline |G| (Hz/m)', 'Offline |slew| (Hz/m/s)'), self.limit_fields):
+            form.addRow(name, field)
+        limits_hint = QLabel('Simulation only. Suggested budgets are 2x original vector peaks, '
+                             'or the previously committed budget. Editable; NOT hardware limits. '
+                             'Size Apply requires positive finite limits.')
+        limits_hint.setWordWrap(True)
+        form.addRow(limits_hint)
         hint = QLabel('Absolute scanner XYZ centre. Absolute MRI4ALL Euler angles '
                       '(Rz @ Ry @ Rx, existing Y-axis sign convention). '
-                      'Only centre and orientation are editable. Dashed = projection; '
-                      'solid = intersection. In each image drag the square to move '
-                      'or the round marker to rotate about the image normal. '
-                      'In 3D drag an arrow tip to translate on a scanner axis or '
-                      'a round corner to rotate. Preview typed fields before dragging.')
+                      'Dashed = projection; solid = intersection. Move/Rotate: square '
+                      'or arrow to translate, round marker/corner to rotate. Resize: '
+                      'diamond or 3D face handle changes size about the fixed centre '
+                      '(0.1 mm steps). RF width requires a centred native source; '
+                      'matrix and third recon extent are locked. '
+                      'Preview typed fields before dragging.')
         hint.setWordWrap(True)
         hint.setTextFormat(Qt.PlainText)
         form.addRow(hint)
@@ -112,7 +132,11 @@ class PlanningDialog(QDialog):
         self.reset_button = QPushButton('Reset opening pose')
         form.addRow(self.preview_button)
         form.addRow(self.reset_button)
-        splitter.addWidget(controls)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(controls)
+        scroll.setMinimumWidth(295)
+        splitter.addWidget(scroll)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 0)
         outer.addWidget(splitter, 1)
@@ -130,8 +154,10 @@ class PlanningDialog(QDialog):
         outer.addLayout(buttons)
         for button in (self.preview_button, self.reset_button, self.cancel_button, self.apply_button):
             button.setAutoDefault(False)
-        for field in self.center_fields + self.angle_fields:
+        for field in self.center_fields + self.angle_fields + self.size_fields + self.limit_fields:
             field.textChanged.connect(self._fields_changed)
+        self.width_field.textChanged.connect(self._fields_changed)
+        self.resize_mode.toggled.connect(self._change_resize_mode)
         self.preview_button.clicked.connect(self._preview)
         self.reset_button.clicked.connect(self._reset)
         self.cancel_button.clicked.connect(self.reject)
@@ -142,19 +168,22 @@ class PlanningDialog(QDialog):
         if self._job is not None or self.session is not None:
             raise RuntimeError('Planning dialog has already started')
         self._start_job('open', lambda: PlanningSession.open(self.folder,
-                        exam_id=self.exam_id, scan_id=self.scan_id))
+                        exam_id=self.exam_id, scan_id=self.scan_id, suggest_limits=True))
 
     def _sync_controls(self):
         idle = self._job is None
         editing = idle and self.session is not None and self.session.state == 'editing'
         ready = editing and len(self.viewers) == 3 and self.planning3d is not None
         controls_ready = ready and not self._dragging
-        for field in self.center_fields + self.angle_fields:
+        for field in self.center_fields + self.angle_fields + self.size_fields + self.limit_fields:
             field.setEnabled(bool(controls_ready))
+        self.width_field.setEnabled(bool(controls_ready and self.session.can_resize_rf_width))
         self.preview_button.setEnabled(bool(controls_ready))
         self.reset_button.setEnabled(bool(controls_ready))
         valid_pose = ready and self._rendered and not self._dirty
-        self.apply_button.setEnabled(bool(valid_pose and not self._dragging))
+        ready_to_commit = valid_pose and (not self.session.is_sized or self.session.offline_limits is not None)
+        self.apply_button.setEnabled(bool(ready_to_commit and not self._dragging))
+        self.resize_mode.setEnabled(bool(valid_pose and not self._dragging))
         self.cancel_button.setEnabled(idle)
         # The current gesture retains its pointer capture while the preview is
         # redrawn. Dirty text, invalidated sessions and workers disable handles.
@@ -223,11 +252,12 @@ class PlanningDialog(QDialog):
         self.view_layout.addWidget(self.planning3d, 1, 1)
         self.planning3d.set_planning_context(None, ref.reference_fov_m, show_fov=False)
         self.planning3d.set_localizer_images([(p.name, p.image, p.geometry) for p in ref.planes])
-        self.planning3d.view.setToolTip('Drag arrow tips to translate in scanner XYZ; '
-            'round corners to rotate. Empty space: orbit; middle/Ctrl+left: pan; '
-            'wheel: zoom. Size and RF width are locked.')
+        self.planning3d.view.setToolTip('Move/Rotate: arrow tips or round corners. '
+            'Resize: original face handles. RF spectral width only on centred sources. '
+            'Empty space: orbit; middle/Ctrl+left: pan; wheel: zoom.')
         callbacks = dict(begin=self._begin_drag, propose=self._drag_pose,
-                         end=self._end_drag, error=self._drag_error)
+                         resize=self._drag_size, end=self._end_drag, error=self._drag_error,
+                         resize_width=session.can_resize_rf_width)
         self._drag_adapters = tuple(PlaneDragAdapter(v, **callbacks) for v in self.viewers) + (
             VolumeDragAdapter(self.planning3d, **callbacks),)
         self._show_pose()
@@ -243,24 +273,51 @@ class PlanningDialog(QDialog):
         for adapter in self._drag_adapters:
             adapter.show_geometry(geom)
         # If any rendering call failed, Apply remains disabled. No disk write.
-        values = pose_fields(self.session.plan)
-        fields = self.center_fields + self.angle_fields
-        for field, value in zip(fields, np.concatenate(values)):
+        values = pose_fields(self.session.plan) + (read_phase_fields(self.session.plan),)
+        fields = self.center_fields + self.angle_fields + self.size_fields
+        limits = self.session.offline_limits
+        limit_values = ('','') if limits is None else (
+            format(limits.max_grad_hz_per_m,'.17g'), format(limits.max_slew_hz_per_m_per_s,'.17g'))
+        texts = [format(float(value),'.12g') for value in np.concatenate(values)] + list(limit_values)
+        for field, value in zip(fields+self.limit_fields,texts):
             blocked = field.blockSignals(True)
             try:
-                field.setText(format(float(value), '.12g'))
+                field.setText(value)
             finally:
                 field.blockSignals(blocked)
         self._shown_fields = self._read_fields()
         sizes = np.asarray(geom.fov_local_m) * 1000.
-        self.extent.setText(f'Locked read FOV: {sizes[0]:.6g} mm\n'
-                            f'Locked phase FOV: {sizes[1]:.6g} mm\n'
-                            f'RF spectral half-power width: {sizes[2]:.6g} mm\n'
+        blocked=self.width_field.blockSignals(True)
+        try:
+            self.width_field.setText(format(float(sizes[2]),'.12g'))
+        finally:
+            self.width_field.blockSignals(blocked)
+        self._shown_width_mm=float(self.width_field.text())
+        width_note=('Editable' if self.session.can_resize_rf_width else 'Locked: non-centred source')
+        self.width_field.setToolTip(width_note+'; zero RF carrier also checked at Apply.')
+        self.extent.setText(f'Read / phase: {sizes[0]:.6g} / {sizes[1]:.6g} mm\n'
+                            f'RF spectral half-power width: {sizes[2]:.6g} mm ({width_note})\n'
                             'Not a nominal or measured Bloch slice thickness.')
         self._dirty = False
         self._rendered = True
-        self.status.setText('Geometry preview only. Apply compiles and audits the exact '
-                            'Pulseq execution; unsupported rotations may be rejected.')
+        if self.session.is_sized and self.session.offline_limits is None:
+            self.status.setText('Geometry preview only. Set both offline gradient limits, then Preview before Apply.')
+        else:
+            self.status.setText('Geometry preview only. Apply compiles and audits the exact '
+                                'Pulseq execution; unsupported dimensions/rotations may be rejected.')
+        self._sync_controls()
+
+    def _change_resize_mode(self, enabled):
+        if self._dragging or self._job is not None or not self._rendered:
+            return
+        try:
+            for adapter in self._drag_adapters:
+                adapter.set_resize_mode(enabled)
+        except Exception as exc:
+            self.session.cancel()
+            self._rendered = False
+            self._dirty = True
+            self.status.setText('Handle mode failed: '+str(exc)+'\nClose and reopen the editor.')
         self._sync_controls()
 
     def _begin_drag(self):
@@ -284,6 +341,25 @@ class PlanningDialog(QDialog):
             return
         self._render_updated_pose()
 
+    def _drag_size(self, sizes_m):
+        if (not self._dragging or self._job is not None or self.session is None
+                or self.session.state != 'editing' or self._dirty or not self._rendered):
+            return
+        target = self.session.plan['target']
+        try:
+            sizes=np.asarray(sizes_m,dtype=float)
+            if sizes.shape not in ((2,),(3,)):
+                raise ValueError('Invalid resize gesture')
+            width=None
+            if sizes.shape==(3,) and sizes[2]!=self.session.geometry.fov_local_m[2]:
+                width=float(sizes[2])
+            self.session.update_pose(center_m=target['center_scanner_m'],
+                frame=target['logical_to_scanner'], target_read_phase_m=sizes[:2],target_rf_width_m=width)
+        except Exception as exc:
+            self._drag_error(str(exc))
+            return
+        self._render_updated_pose()
+
     def _drag_error(self, message):
         self.status.setText('Drag rejected: ' + message +
             '\nLast valid preview retained. Move back within bounds or use numeric fields.')
@@ -294,7 +370,15 @@ class PlanningDialog(QDialog):
 
     def _read_fields(self):
         return tuple(np.asarray([float(f.text()) for f in fields], dtype=float)
-                     for fields in (self.center_fields, self.angle_fields))
+                     for fields in (self.center_fields, self.angle_fields, self.size_fields))
+
+    def _read_limits(self):
+        values = [field.text().strip() for field in self.limit_fields]
+        if not any(values):
+            return None
+        if not all(values):
+            raise ValueError('Enter both offline gradient and slew limits')
+        return GradientLimits(*map(float, values))
 
     def _fields_changed(self, *_):
         self._dirty = True
@@ -309,11 +393,16 @@ class PlanningDialog(QDialog):
         self._dirty = True
         self._sync_controls()
         try:
-            center, angles = self._read_fields()
-            shown_center, shown_angles = self._shown_fields
-            center, frame = pose_from_fields(self.session.plan, shown_center_mm=shown_center,
+            center, angles, sizes = self._read_fields()
+            shown_center, shown_angles, shown_sizes = self._shown_fields
+            limits = self._read_limits()
+            plan = self.session.plan
+            center, frame = pose_from_fields(plan, shown_center_mm=shown_center,
                 shown_angles_deg=shown_angles, center_mm=center, angles_deg=angles)
-            self.session.update_pose(center_m=center, frame=frame)
+            size = size_from_fields(plan, shown_mm=shown_sizes, entered_mm=sizes)
+            width=rf_width_from_field(plan,shown_mm=self._shown_width_mm,entered_mm=float(self.width_field.text()))
+            self.session.update_pose(center_m=center, frame=frame, target_read_phase_m=size,target_rf_width_m=width)
+            self.session.set_offline_limits(limits)
         except Exception as exc:
             self.status.setText('Pose preview rejected: ' + str(exc) + '\nCorrect the fields or reset.')
             self._dirty = True

@@ -130,7 +130,8 @@ def test_qt_native_3d_renderer_reuses_move_corner_items_never_faces(session_fact
         FOV_FACE_HANDLE_SPECS=W.FOV_FACE_HANDLE_SPECS,FOV_MOVE_HANDLE_SPECS=W.FOV_MOVE_HANDLE_SPECS,
         FOV_MOVE_ARROW_LENGTH_M=W.FOV_MOVE_ARROW_LENGTH_M)
     for name in ('show_imported_planning_geometry','_draw_fov_wireframe','refresh_planning_geometry',
-                 '_draw_fov_handles','_hide_imported_drag_handles','set_imported_drag_enabled'):
+                 '_draw_fov_handles','_hide_imported_drag_handles','set_imported_drag_enabled',
+                 'set_imported_resize_enabled'):
         setattr(widget,name,MethodType(getattr(W,name),widget))
     widget.show_imported_planning_geometry(geom); widget.set_imported_drag_enabled(True)
     assert not widget.planning_editable and widget.planning_state is None
@@ -142,6 +143,25 @@ def test_qt_native_3d_renderer_reuses_move_corner_items_never_faces(session_fact
     length=max(.025,.20*float(max(geom.fov_local_m)))
     for key,axis,_ in W.FOV_MOVE_HANDLE_SPECS:
         np.testing.assert_array_equal(widget._fov_move_positions_scanner_m[key],geom.center_scanner_m+np.asarray(axis)*length)
+    widget.set_imported_resize_enabled(True)
+    expected_faces={key:(axis,sign) for key,axis,sign in W.FOV_FACE_HANDLE_SPECS if axis in (0,1)}
+    assert len(expected_faces)==4 and set(widget.fov_face_handle_positions_scanner_m)==set(expected_faces)
+    for key,item in widget.fov_face_handle_items.items():
+        assert item.visible==(key in expected_faces)
+        if key in expected_faces:
+            axis,sign=expected_faces[key]
+            np.testing.assert_allclose(widget.fov_face_handle_positions_scanner_m[key],
+                geom.center_scanner_m+geom.rotation_local_to_scanner[:,axis]*geom.fov_local_m[axis]/2*sign,rtol=0,atol=1e-12)
+    assert not any(i.visible for i in widget.fov_corner_handle_items.values())
+    assert not any(i.visible for i in widget.fov_move_handle_items.values())
+    widget.set_imported_resize_enabled(True,include_width=True)
+    assert set(widget.fov_face_handle_positions_scanner_m)==set(widget.fov_face_handle_items)
+    assert all(i.visible for i in widget.fov_face_handle_items.values())
+    widget.set_imported_resize_enabled(True)
+    assert set(widget.fov_face_handle_positions_scanner_m)==set(expected_faces)
+    widget.set_imported_resize_enabled(False)
+    assert not any(i.visible for i in widget.fov_face_handle_items.values())
+    assert all(i.visible for i in widget.fov_corner_handle_items.values())
     widget.set_imported_drag_enabled(False)
     assert not widget._fov_move_positions_scanner_m and widget.fov_corner_positions_scanner_m is None
     assert not any(i.visible for i in widget.fov_corner_handle_items.values())
@@ -208,14 +228,15 @@ def test_qt_volume_adapter_on_existing_gl_camera_without_rendering(session_facto
     _,open_session=session_factory; geom=open_session().geometry
     view=PlanningGLViewWidget();view.resize(640,480)
     view.setCameraPosition(distance=.35,elevation=35.,azimuth=25.)
-    flags=[];seen,callbacks=_callbacks()
+    flags=[];mode_flags=[];seen,callbacks=_callbacks();sizes=[]
     endpoint=geom.center_scanner_m+np.array([.025,0.,0.])
     widget=NS(view=view,_fov_move_positions_scanner_m={'move_x':endpoint},
               fov_corner_positions_scanner_m=None,
               fov_face_handle_positions_scanner_m={'face_x':geom.center_scanner_m},
-              set_imported_drag_enabled=flags.append)
+              FOV_FACE_HANDLE_SPECS=(('face_read',0,1),('face_phase',1,1),('face_slice',2,1)),
+              set_imported_drag_enabled=flags.append,set_imported_resize_enabled=mode_flags.append)
     try:
-        adapter=VolumeDragAdapter(widget,**callbacks)
+        adapter=VolumeDragAdapter(widget,resize=sizes.append,**callbacks)
         adapter.show_geometry(geom);adapter.set_enabled(True)
         cam=camera_from_view(view);start=cam.project(endpoint)
         end=cam.project(endpoint+np.array([.003,0.,0.]))
@@ -240,5 +261,78 @@ def test_qt_volume_adapter_on_existing_gl_camera_without_rendering(session_facto
         np.testing.assert_allclose(r.T@r,np.eye(3),rtol=0,atol=2e-14)
         assert np.linalg.det(r)==pytest.approx(1.) and not np.array_equal(r,geom.rotation_local_to_scanner)
         adapter.set_enabled(False);assert flags==[True,False]
+        # Same real camera and input filter; the original face renderer is
+        # exercised separately. No legacy editable flag is used here.
+        axis=geom.rotation_local_to_scanner[:,0]
+        face=geom.center_scanner_m+axis*geom.fov_local_m[0]/2
+        widget.fov_face_handle_positions_scanner_m={'face_read':face,
+            'face_slice':geom.center_scanner_m+geom.rotation_local_to_scanner[:,2]*geom.fov_local_m[2]/2}
+        adapter.set_resize_mode(True);adapter.set_enabled(True)
+        assert mode_flags==[True] and set(adapter._positions(cam))=={'face_read'}
+        start=cam.project(face);end=cam.project(face+axis*.002)
+        assert adapter.hit(start)=='face_read'
+        assert adapter.eventFilter(view,event(QEvent.MouseButtonPress,start,Qt.LeftButton,Qt.LeftButton))
+        assert adapter.eventFilter(view,event(QEvent.MouseMove,end,Qt.NoButton,Qt.LeftButton))
+        assert adapter.eventFilter(view,event(QEvent.MouseButtonRelease,end,Qt.LeftButton,Qt.NoButton))
+        expected=geom.fov_local_m[:2].copy();expected[0]+=.004
+        np.testing.assert_allclose(sizes[-1],expected,rtol=0,atol=1e-12)
+        assert seen['begin']==seen['end']==2 and not seen['errors']
+        adapter.set_enabled(False)
     finally:
         view.close();app.processEvents()
+
+
+@pytest.mark.parametrize('axis_index',[0,2],ids=['read','rf_width'])
+def test_qt_actual_plane_resize_adapter_uses_existing_filter(session_factory,monkeypatch,axis_index):
+    from PyQt5.QtCore import QEvent, QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication
+    from services.ui.viewerwidget import ViewerWidget
+    from services.ui.pulseq_drag_adapter import PlaneDragAdapter
+    app=QApplication.instance() or QApplication([])
+    _,opened=session_factory; session=opened();geom=session.geometry
+    # The reference images may have signed/oblique frames. No plane is
+    # required to be parallel to the prescribed read/phase plane. Choose
+    # the largest projected read/phase area (independent of handle code).
+    # This avoids coincident projected axes in an edge-on view.
+    def projected_area(p):
+        g=p.geometry
+        return abs(float(np.dot(np.cross(g.horizontal_scanner,g.vertical_scanner),
+                                geom.rotation_local_to_scanner[:,2])))
+    planes=session.reference.planes
+    assert len(planes)==3, 'Expected all three reference planes'
+    axis=geom.rotation_local_to_scanner[:,axis_index]
+    if axis_index==0:
+        plane=max(planes,key=projected_area)
+    else:
+        plane=max(planes,key=lambda p:np.hypot(axis@p.geometry.horizontal_scanner,axis@p.geometry.vertical_scanner))
+    g=plane.geometry
+    projected=np.array([np.dot(g.horizontal_scanner,axis),np.dot(g.vertical_scanner,axis)])
+    assert np.linalg.norm(projected)>=.25, 'No well-conditioned resize projection'
+    viewer=ViewerWidget();seen,callbacks=_callbacks();sizes=[]
+    try:
+        viewer.resize(640,480);viewer.load_imported_localizer_plane(plane,session.reference.reference_fov_m,None)
+        viewer.show_imported_planning_geometry(geom);viewer.show();app.processEvents()
+        adapter=PlaneDragAdapter(viewer,resize=sizes.append,resize_width=axis_index==2,**callbacks)
+        monkeypatch.setattr(adapter.surface,'grabMouse',lambda:None)
+        adapter.show_geometry(geom);adapter.set_enabled(True);adapter.set_resize_mode(True)
+        assert not adapter.markers['translate'].isVisible() and not adapter.markers['rotate'].isVisible()
+        handle=f'resize_{axis_index}_1';assert adapter.markers[handle].isVisible()
+        face=geom.center_scanner_m+axis*geom.fov_local_m[axis_index]/2
+        expected_xy=g.scanner_to_image_xy(face)
+        np.testing.assert_allclose(adapter.positions[handle],expected_xy,rtol=0,atol=1e-10)
+        start=adapter._screen(expected_xy)
+        end=adapter._screen(g.scanner_to_image_xy(face+axis*.002))
+        assert adapter.hit(start)==handle
+        def event(kind,xy,button,buttons):
+            return QMouseEvent(kind,QPointF(float(xy[0]),float(xy[1])),button,buttons,Qt.NoModifier)
+        assert adapter.eventFilter(adapter.surface,event(QEvent.MouseButtonPress,start,Qt.LeftButton,Qt.LeftButton))
+        assert adapter.eventFilter(adapter.surface,event(QEvent.MouseMove,end,Qt.NoButton,Qt.LeftButton))
+        assert adapter.eventFilter(adapter.surface,event(QEvent.MouseButtonRelease,end,Qt.LeftButton,Qt.NoButton))
+        assert seen['begin']==seen['end']==1 and not seen['errors'] and not seen['poses']
+        expected=(geom.fov_local_m if axis_index==2 else geom.fov_local_m[:2]).copy();expected[axis_index]+=.004
+        np.testing.assert_allclose(sizes[-1],expected,rtol=0,atol=1e-12)
+        adapter.set_resize_mode(False);assert adapter.markers['translate'].isVisible()
+        assert not any(item.isVisible() for key,item in adapter.markers.items() if key.startswith('resize_'))
+    finally:
+        viewer.close();app.processEvents()

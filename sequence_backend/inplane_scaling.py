@@ -1,4 +1,4 @@
-"""Offline native-axis, fixed-matrix selective-2D Pulseq FOV scaling.
+"""Offline native-axis, fixed-matrix selective-2D Pulseq geometry scaling.
 
 No new ScanTask admission. The narrow serialized-template adapter edits only
 standard Pulseq 1.5.0 trap amplitudes/references and recognized FOV definitions;
@@ -48,13 +48,26 @@ class InplaneScale:
     logical_scale: tuple
     scanner_scale: tuple
     frame: tuple
+    source_rf_width_m: float | None = None
+    target_rf_width_m: float | None = None
 
 
-def prescribe_scale(metadata, frame, target_read_phase_m):
+def _width(value, name):
+    a = np.asarray(value)
+    require(a.shape == () and a.dtype.kind in 'iuf'
+            and np.isfinite(a) and float(a) > 0, 'Invalid ' + name)
+    return float(a)
+
+
+def prescribe_scale(metadata, frame, target_read_phase_m, *,
+                     source_rf_width_m=None, target_rf_width_m=None):
     """Fixed matrix/dwell, exact signed orthogonal source encoding frame.
 
     Frame columns = read, phase, slice. Scale each complete gradient waveform,
     not just its ADC plateau. Preserve encoded/recon oversampling ratios.
+    An explicit RF spectral-width pair additionally scales the whole native
+    slice axis, including excitation, rephaser and spoiler. It does NOT set
+    either reconstruction or encoded FOV's third component.
     """
     rfov = _vector(metadata['recon_fov_m'], 3, 'source reconstruction FOV')
     efov = _vector(metadata['encoded_fov_m'], 3, 'source encoded FOV')
@@ -74,11 +87,20 @@ def prescribe_scale(metadata, frame, target_read_phase_m):
         new_e = efov * size_ratio
         logical = 1.0 / size_ratio
         scanner = np.abs(r) @ logical
+    require((source_rf_width_m is None) == (target_rf_width_m is None),
+            'Both source and target RF spectral widths are required')
+    if target_rf_width_m is not None:
+        source_rf_width_m = _width(source_rf_width_m, 'source RF spectral width')
+        target_rf_width_m = _width(target_rf_width_m, 'target RF spectral width')
+        with np.errstate(over='ignore', under='ignore', divide='ignore', invalid='ignore'):
+            logical[2] = np.divide(source_rf_width_m, target_rf_width_m)
+            scanner = np.abs(r) @ logical
     require(np.all(np.isfinite(np.r_[new_e, logical, scanner]))
-            and np.all(np.r_[new_e, logical, scanner] > 0), 'Unrepresentable FOV scale')
-    require(logical[2] == 1 and new_e[2] == efov[2], 'Slice dimension must not change')
+            and np.all(np.r_[new_e, logical, scanner] > 0), 'Unrepresentable FOV or RF width scale')
+    require(new_e[2] == efov[2] and new_r[2] == rfov[2], 'Third encoding dimension must not change')
     return InplaneScale(tuple(rfov), tuple(efov), tuple(new_r), tuple(new_e),
-                        tuple(logical), tuple(scanner), tuple(tuple(float(x) for x in row) for row in r))
+                        tuple(logical), tuple(scanner), tuple(tuple(float(x) for x in row) for row in r),
+                        source_rf_width_m, target_rf_width_m)
 
 
 _SECTION = re.compile(r'^\s*\[([A-Za-z0-9_]+)\]\s*(?:#.*)?$')
@@ -174,7 +196,9 @@ def scale_template_bytes(raw, spec):
     shared gradient ID if different scanner-axis scales require it. Replace the
     obsolete source signature with a fresh Pulseq MD5 checksum of the derived
     bytes, required by the existing PyPulseqPP verify=True template reader.
-    The unchanged slice gradient has the original amplitude and times exactly.
+    Unscaled gradients retain their original amplitude and times exactly.
+    If the RF-width pair is supplied, all normal-axis traps scale with it;
+    native-centred RF admission and physical checks belong to the compiler.
     """
     require(isinstance(raw, bytes) and isinstance(spec, InplaneScale), 'Expected template bytes and scale')
     # Sign the exact bytes that will be written, using canonical LF so a text
@@ -233,7 +257,7 @@ def scale_template_bytes(raw, spec):
     mapping = {}; added = []; next_id = max(traps) + 1
     for gid, scales in used.items():
         i, original = traps[gid]
-        # Prefer retaining the original ID and exact row on the slice axis.
+        # Prefer retaining the original ID and exact row on any unscaled axis.
         for n, scale in enumerate(sorted(scales, key=lambda x: (x != 1.0, x))):
             fields = original.copy()
             if n:
@@ -398,12 +422,18 @@ def verify_scaled_kspace(original, candidate, spec):
     error = np.max(np.abs(b-expected), axis=1)
     bound = KSPACE_REL_BOUND * np.max(np.abs(expected), axis=1) + 1e-8
     require(np.all(error <= bound), 'Physical ADC trajectory does not match FOV scaling')
-    # Dimensionless MRD trajectory should remain unchanged at fixed matrix.
+    # In-plane dimensionless MRD trajectory is invariant at fixed matrix.
+    # The third encoded extent is NOT the RF spectral width. The physical
+    # residual normal moment, if nonzero, scales with the normal gradient;
+    # preserve the same comparison bound against that predicted residual.
     frame = np.asarray(spec.frame)
     old_k = (frame.T @ a) * np.asarray(spec.source_encoded_fov_m)[:,None]
     new_k = (frame.T @ b) * np.asarray(spec.target_encoded_fov_m)[:,None]
-    delta = np.max(np.abs(new_k-old_k), axis=1)
-    require(np.all(delta <= KSPACE_REL_BOUND*np.max(np.abs(old_k),axis=1)+1e-8),
+    ideal_k = old_k.copy()
+    if spec.logical_scale[2] != 1.0:
+        ideal_k[2] *= spec.logical_scale[2]
+    delta = np.max(np.abs(new_k-ideal_k), axis=1)
+    require(np.all(delta <= KSPACE_REL_BOUND*np.max(np.abs(ideal_k),axis=1)+1e-8),
             'Encoded-FOV normalized ADC trajectory changed')
     return {'samples': int(a.shape[1]), 'max_error_scanner_cycles_per_m': error.tolist(),
             'max_error_normalized': delta.tolist()}
@@ -420,12 +450,50 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def compile_inplane_preview(snapshot_dir, target_read_phase_m, *, limits):
+def _require_centered_rf_source(sequence, offset_m):
+    """Thickness scaling preserves RF bytes; never retain an off-centre carrier.
+
+    This first extension supports only a genuinely centred native excitation.
+    The existing positioning compiler can set RF/ADC offsets AFTER scaling.
+    Reject nonzero ppm carriers too; do not silently recenter a prescription.
+    """
+    require(float(offset_m) == 0.0, 'RF width scaling requires a centred native slice')
+    count = 0
+    for bid in sequence.block_events:
+        rf = sequence.get_block(bid).rf
+        if rf is not None:
+            count += 1
+            require(float(rf.freq_offset) == 0.0 and float(getattr(rf, 'freq_ppm', 0.0)) == 0.0,
+                    'RF width scaling requires zero RF carrier frequency/ppm')
+    require(count > 0, 'RF width scaling requires selective RF events')
+
+
+def verify_rf_width(spec, actual):
+    """Verify native RF spectral width with reciprocal trap writer error.
+
+    Small-tip half-power width is inversely proportional to plateau gradient
+    magnitude for an unchanged RF envelope. A relative amplitude serialization
+    error epsilon gives a reciprocal width interval w/(1+eps)..w/(1-eps).
+    Keep the previous absolute width bound for no normal-axis change.
+    This is an extra check on the existing audit, not a Bloch thickness claim.
+    """
+    actual = _width(actual, 'audited RF spectral width')
+    expected = _width(spec.target_rf_width_m, 'requested RF spectral width')
+    epsilon = AMPLITUDE_RTOL if spec.logical_scale[2] != 1.0 else 0.0
+    require(expected/(1+epsilon)-FOV_ATOL_M <= actual <= expected/(1-epsilon)+FOV_ATOL_M,
+            'RF spectral width differs from the requested scale')
+    return actual
+
+
+def compile_inplane_preview(snapshot_dir, target_read_phase_m, *, limits, target_rf_width_m=None):
     """Revalidate an ordinary original snapshot; compile in an isolated tmp dir.
 
-    Only unpositioned selective orthogonal sources supported here. Normal RF
-    offsets are unchanged because the slice gradient/position are unchanged.
-    In-plane/oblique offsets must be compiled AFTER resizing in the next stage.
+    Existing callers with no RF width retain exactly the in-plane-only path.
+    An explicit target RF width uses the same scaler/materializer and actual
+    RF audit; only centred selective native sources are eligible for it.
+    In-plane/oblique positioning must happen AFTER resizing. The RF target is
+    a small-tip spectral half-power width, never a nominal slab or measured
+    Bloch thickness. Third encoded/reconstruction FOV remains unchanged.
     No files are published to a queue, library, completed scan or user output.
     """
     from sequence_backend.snapshot import FILES, read_snapshot
@@ -457,9 +525,16 @@ def compile_inplane_preview(snapshot_dir, target_read_phase_m, *, limits):
     rf = audit_slice_file(src_exec, normal, offset)
     require(rf['status'] == 'passed_offline_rf_geometry' and rf['execution_sha256'] == original['execution_sha256']
             and rf['hardware'] == 'not_checked', 'Source RF geometry did not pass')
-    spec = prescribe_scale(v['metadata'], frame, target_read_phase_m)
     source = _read_sequence(src_exec, template=False)
     require(source.check_timing()[0], 'Source timing check failed')
+    width_requested = target_rf_width_m is not None
+    if width_requested:
+        _require_centered_rf_source(source, offset)
+        spec = prescribe_scale(v['metadata'], frame, target_read_phase_m,
+            source_rf_width_m=rf['small_tip_half_power_width_m'],
+            target_rf_width_m=target_rf_width_m)
+    else:
+        spec = prescribe_scale(v['metadata'], frame, target_read_phase_m)
     for bid in source.block_events:
         adc = source.get_block(bid).adc
         if adc is not None:
@@ -494,15 +569,19 @@ def compile_inplane_preview(snapshot_dir, target_read_phase_m, *, limits):
         candidate_rf = audit_slice_file(path, normal, offset)
         require(candidate_rf['execution_sha256'] == eid and candidate_rf['status'] == rf['status']
                 and candidate_rf['thickness_scope'] == rf['thickness_scope']
-                and candidate_rf['hardware'] == 'not_checked'
-                and abs(float(candidate_rf['small_tip_half_power_width_m'])-float(rf['small_tip_half_power_width_m'])) <= 1e-12,
-                'RF spectral width or audit changed')
+                and candidate_rf['hardware'] == 'not_checked', 'RF geometry audit changed')
+        if width_requested:
+            verify_rf_width(spec, candidate_rf['small_tip_half_power_width_m'])
+        else:
+            require(abs(float(candidate_rf['small_tip_half_power_width_m'])-float(rf['small_tip_half_power_width_m'])) <= 1e-12,
+                    'RF spectral width or audit changed')
         candidate = _read_sequence(path, template=False)
         require(candidate.check_timing()[0], 'Scaled timing check failed')
         after_peaks = check_gradient_limits(candidate, limits)
         verify_scaled_blocks(source, candidate, spec)
         kspace = verify_scaled_kspace(source, candidate, spec)
-        report = {'schema_version': 1, 'status': 'compiled_inplane_preview_only',
+        report = {'schema_version': 1, 'status': ('compiled_selective_geometry_preview_only'
+                                                   if width_requested else 'compiled_inplane_preview_only'),
                   'source_template_sha256': original['template_id'], 'source_execution_sha256': original['execution_sha256'],
                   'derived_template_sha256': _sha(derived), 'execution_sha256': eid,
                   'source_fov_m': {'recon': list(spec.source_recon_fov_m), 'encoded': list(spec.source_encoded_fov_m)},
@@ -513,6 +592,9 @@ def compile_inplane_preview(snapshot_dir, target_read_phase_m, *, limits):
                   'thickness_scope': candidate_rf['thickness_scope'], 'source_gradient_peaks': before_peaks,
                   'target_gradient_peaks': after_peaks, 'offline_limits': vars(limits), 'trajectory_comparison': kspace,
                   'acquisition': 'not_authorized', 'hardware': 'not_checked'}
+        if width_requested:
+            report.update(source_rf_width_m=spec.source_rf_width_m,
+                          target_rf_width_m=spec.target_rf_width_m)
         json.dumps(report, allow_nan=False)
         require(read_snapshot(directory, _allow_planned=False) == original
                 and all(_read_planning_file(directory/name) == raw for name, raw in contents.items()),

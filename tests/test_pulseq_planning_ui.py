@@ -251,6 +251,7 @@ def dialog_fixture(session_factory,monkeypatch):
         def __init__(self,viewer,**callbacks): self.enabled=False; self.callbacks=callbacks
         def set_enabled(self,value): self.enabled=bool(value)
         def show_geometry(self,geometry): self.geometry=geometry
+        def set_resize_mode(self,enabled): self.resize_mode=bool(enabled)
     monkeypatch.setattr(dlg,'ViewerWidget',Viewer)
     monkeypatch.setattr(dlg,'Planning3DWidget',View3D)
     monkeypatch.setattr(dlg,'PlaneDragAdapter',Drag)
@@ -302,4 +303,107 @@ def test_qt_render_failure_cannot_apply(dialog_fixture,monkeypatch):
     monkeypatch.setattr(dialog.viewers[1],'show_imported_planning_geometry',fail)
     dialog.center_fields[0].setText('4.0'); dialog.preview_button.click()
     assert s.state=='closed' and not dialog.apply_button.isEnabled()
+    assert hashes(d.folder)==before
+
+
+@pytest.mark.parametrize('bad',[[0.,20.],[-1.,20.],[np.nan,20.],[20.,np.inf],[20.]])
+def test_invalid_size_fields_do_not_produce_prescription(bad):
+    p={'source':{'recon_fov_m':[.06,.052,.01]},'target':{}}
+    with pytest.raises(ImportRejected):
+        ui.size_from_fields(p,shown_mm=[60.,52.],entered_mm=bad)
+
+
+def test_size_fields_preserve_untouched_binary_value():
+    p={'source':{'recon_fov_m':[.060000000000003,.05123456789123,.01]},'target':{}}
+    size=ui.size_from_fields(p,shown_mm=[60.,51.2345678912],entered_mm=[70.,51.2345678912])
+    np.testing.assert_array_equal(size,[.07,.05123456789123])
+    p['target']['read_phase_fov_m']=[.055,.0520000000000003]
+    np.testing.assert_array_equal(ui.size_from_fields(p,shown_mm=[55.,52.],entered_mm=[55.,52.]),p['target']['read_phase_fov_m'])
+
+
+def test_qt_size_preview_drag_limits_reset_cancel(dialog_fixture):
+    from sequence_backend.inplane_scaling import GradientLimits
+    d,s,dialog=dialog_fixture; before=hashes(d.folder); original=s.plan
+    g=s.geometry; old_width=g.fov_local_m[2]
+    # No-op fields keep the v1 controller/commit path.
+    dialog.preview_button.click(); assert not s.is_sized
+    dialog.size_fields[0].setText('70')
+    assert not dialog.apply_button.isEnabled() and not dialog.resize_mode.isEnabled()
+    dialog.preview_button.click(); assert s.is_sized
+    assert s.plan['target']['read_phase_fov_m']==[.07,.052]
+    assert not dialog.apply_button.isEnabled()  # explicit budget missing
+    assert s.geometry.fov_local_m[2]==old_width
+    dialog.limit_fields[0].setText('1000000');dialog.limit_fields[1].setText('10000000000')
+    dialog.preview_button.click()
+    assert s.offline_limits==GradientLimits(1e6,1e10) and dialog.apply_button.isEnabled()
+    dialog.resize_mode.setChecked(True)
+    assert all(adapter.resize_mode for adapter in dialog._drag_adapters)
+    assert dialog._begin_drag() and not dialog.resize_mode.isEnabled()
+    prior=s.plan; dialog._drag_size([.071,.054]); last=s.plan
+    assert last['source']==original['source'] and last['reference']==original['reference']
+    assert last['target']['center_scanner_m']==prior['target']['center_scanner_m']
+    assert last['target']['logical_to_scanner']==prior['target']['logical_to_scanner']
+    assert last['target']['read_phase_fov_m']==[.071,.054]
+    assert all(v.geometry is dialog.planning3d.geometry for v in dialog.viewers)
+    dialog._drag_size([-.01,.054]); assert s.plan==last and 'Last valid preview retained' in dialog.status.text()
+    dialog._end_drag(); assert dialog.apply_button.isEnabled()
+    dialog.resize_mode.setChecked(False)
+    assert not any(adapter.resize_mode for adapter in dialog._drag_adapters)
+    dialog.limit_fields[1].setText('nan');dialog.preview_button.click()
+    assert not dialog.apply_button.isEnabled() and s.plan==last
+    dialog.reset_button.click(); assert s.plan==original and s.offline_limits is None
+    assert dialog.apply_button.isEnabled()
+    dialog.cancel_button.click(); assert s.state=='closed' and hashes(d.folder)==before
+
+
+@pytest.mark.parametrize('bad',[0.,-1.,np.nan,np.inf])
+def test_invalid_rf_width_numeric_input(bad):
+    with pytest.raises(ImportRejected):ui.rf_width_from_field({},shown_mm=7.8,entered_mm=bad)
+
+
+def test_rf_width_field_preserves_untouched_precision():
+    assert ui.rf_width_from_field({},shown_mm=7.8,entered_mm=7.8) is None
+    assert ui.rf_width_from_field({},shown_mm=7.8,entered_mm=6.4)==.0064
+
+
+def test_rf_width_controller_preserves_source_and_rejects_noncentred(session_factory):
+    from services.ui.pulseq_planning import PlanningSession
+    d,open_session=session_factory;s=open_session();p=s.plan
+    # Existing fixture may use a nonzero source centre. Use an isolated
+    # in-memory plan with a verified centred source description for this test.
+    p['source']['source_center_scanner_m']=[0.,0.,0.]
+    local=PlanningSession(s.folder,s.exam_id,s.revision,p,s.reference)
+    before=hashes(d.folder)
+    t=p['target'];local.update_pose(center_m=t['center_scanner_m'],frame=t['logical_to_scanner'],target_rf_width_m=.0064)
+    assert local.is_sized and local.geometry.fov_local_m[2]==.0064
+    prior=local.plan;local.update_pose(center_m=t['center_scanner_m'],frame=t['logical_to_scanner'])
+    assert local.plan==prior and local.plan['source']==p['source']
+    with pytest.raises(ValueError):local.update_pose(center_m=t['center_scanner_m'],frame=t['logical_to_scanner'],target_rf_width_m=-1.)
+    assert local.plan==prior
+    local.reset();assert local.plan==p
+    p['source']['source_center_scanner_m']=[0.,0.,.004]
+    off=PlanningSession(s.folder,s.exam_id,s.revision,p,s.reference)
+    assert not off.can_resize_rf_width
+    with pytest.raises(ValueError,match='centred native slice'):
+        off.update_pose(center_m=t['center_scanner_m'],frame=t['logical_to_scanner'],target_rf_width_m=.0064)
+    assert off.plan==p and hashes(d.folder)==before
+
+
+
+def test_qt_rf_width_numeric_and_drag_use_same_session(dialog_fixture):
+    from services.ui.pulseq_planning import PlanningSession
+    d,s,dialog=dialog_fixture; before=hashes(d.folder)
+    plan=s.plan;plan['source']['source_center_scanner_m']=[0.,0.,.004]
+    dialog.session=PlanningSession(s.folder,s.exam_id,s.revision,plan,s.reference,s.offline_limits)
+    dialog._show_pose();assert not dialog.width_field.isEnabled()
+    plan['source']['source_center_scanner_m']=[0.,0.,0.]
+    dialog.session=local=PlanningSession(s.folder,s.exam_id,s.revision,plan,s.reference,s.offline_limits)
+    dialog._show_pose();assert dialog.width_field.isEnabled()
+    dialog.width_field.setText('6.4');assert not dialog.apply_button.isEnabled()
+    dialog._preview();assert local.is_sized and local.plan['target']['target_rf_width_m']==.0064
+    dialog.resize_mode.setChecked(True);assert dialog._begin_drag()
+    geom=local.geometry;size=geom.fov_local_m.copy();size[2]+=.0002
+    dialog._drag_size(size);assert local.plan['target']['target_rf_width_m']==size[2]
+    np.testing.assert_array_equal(local.geometry.fov_local_m[:2],geom.fov_local_m[:2])
+    dialog._end_drag();dialog._reset();assert local.plan==plan
     assert hashes(d.folder)==before

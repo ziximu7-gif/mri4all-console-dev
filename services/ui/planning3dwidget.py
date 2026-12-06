@@ -496,6 +496,8 @@ class Planning3DWidget(QWidget):
         super().__init__(parent)
         self._imported_planning_geometry = None
         self._imported_drag_enabled = False
+        self._imported_resize_enabled = False
+        self._imported_resize_width = False
         self._fov_move_positions_scanner_m = {}
 
         layout = QVBoxLayout(self)
@@ -2395,6 +2397,8 @@ class Planning3DWidget(QWidget):
         """
         self._imported_planning_geometry = None
         self._imported_drag_enabled = False
+        self._imported_resize_enabled = False
+        self._imported_resize_width = False
         self._fov_move_positions_scanner_m = {}
         self._clear_other_region_items()
         self.planning_scene = None
@@ -2452,6 +2456,8 @@ class Planning3DWidget(QWidget):
     ):
         self._imported_planning_geometry = None
         self._imported_drag_enabled = False
+        self._imported_resize_enabled = False
+        self._imported_resize_width = False
         self._fov_move_positions_scanner_m = {}
         self._clear_other_region_items()
         self.planning_scene = None
@@ -3104,6 +3110,17 @@ class Planning3DWidget(QWidget):
         self._imported_planning_geometry = scan_geometry
         self.refresh_planning_geometry()
 
+    def set_imported_resize_enabled(self, enabled, *, include_width=False):
+        """Toggle native resize without enabling any legacy Box3D editing."""
+        enabled = bool(enabled)
+        if enabled and (self._imported_planning_geometry is None
+                        or self.planning_state is not None or self.planning_editable):
+            raise ValueError("Native resize requires an isolated physical preview")
+        self._imported_resize_enabled = enabled
+        self._imported_resize_width = enabled and bool(include_width)
+        if getattr(self, "_imported_drag_enabled", False) and self._imported_planning_geometry is not None:
+            self.refresh_planning_geometry()
+
     def set_imported_drag_enabled(self, enabled):
         """Show native move/corner handles without enabling legacy Box3D edits."""
         enabled = bool(enabled)
@@ -3192,6 +3209,23 @@ class Planning3DWidget(QWidget):
             self._draw_fov_wireframe(self._imported_planning_geometry)
             if getattr(self, "_imported_drag_enabled", False):
                 self._draw_fov_handles(self._imported_planning_geometry, native=True)
+                if getattr(self, "_imported_resize_enabled", False):
+                    # Reuse actual legacy face items. Only an eligible native
+                    # prescription enables the RF spectral-width pair.
+                    axes = range(3 if getattr(self, "_imported_resize_width", False) else 2)
+                    permitted = {key for key, axis, _ in self.FOV_FACE_HANDLE_SPECS if axis in axes}
+                    for key, item in self.fov_face_handle_items.items():
+                        if key not in permitted:
+                            item.hide()
+                    self.fov_face_handle_positions_scanner_m = {
+                        key: point for key, point in self.fov_face_handle_positions_scanner_m.items()
+                        if key in permitted}
+                    for group in (self.fov_corner_handle_items, self.fov_move_handle_items,
+                                  self.fov_move_axis_items):
+                        for item in group.values():
+                            item.hide()
+                    self.fov_corner_positions_scanner_m = None
+                    self._fov_move_positions_scanner_m = {}
             else:
                 self._hide_imported_drag_handles()
             return
@@ -3339,8 +3373,9 @@ class Planning3DWidget(QWidget):
             dtype=float,
         )
 
-        if native:
-            # Never render (or hit-test) face resize handles in native mode.
+        if native and not getattr(self, "_imported_resize_enabled", False):
+            # Rigid native mode has no face handles. Resize mode reuses the
+            # original face renderer; the caller filters disabled faces.
             self.fov_face_handle_positions_scanner_m = {}
             for item in self.fov_face_handle_items.values():
                 item.hide()

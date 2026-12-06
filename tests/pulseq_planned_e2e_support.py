@@ -495,6 +495,40 @@ def gesture_target(session, rotated):
     return deepcopy(session.plan['target'])
 
 
+def resize_gesture_target(session, rotated):
+    """Change physical sizes via the same 2D resize helper used by the dialog."""
+    from services.ui.pulseq_pose_drag import plane_resize_gesture
+    before=session.geometry
+    wanted=np.asarray(before.fov_local_m[:2])*([1.25,1.125] if rotated else [.875,1.25])
+    for index in (0,1):
+        geom=session.geometry;axis=geom.rotation_local_to_scanner[:,index]
+        # Prefer the plane with the largest signed-axis projection.
+        def score(plane):
+            return np.hypot(axis@plane.horizontal_scanner,axis@plane.vertical_scanner)
+        plane=max((p.geometry for p in session.reference.planes),key=score)
+        start=plane.scanner_to_image_xy(geom.center_scanner_m+axis*geom.fov_local_m[index]/2)
+        end=plane.scanner_to_image_xy(geom.center_scanner_m+axis*wanted[index]/2)
+        size=plane_resize_gesture(geom,plane,index,1,start)(end)
+        session.update_pose(center_m=geom.center_scanner_m,frame=geom.rotation_local_to_scanner,target_read_phase_m=size)
+    assert session.is_sized
+    np.testing.assert_allclose(session.geometry.fov_local_m[:2],wanted,rtol=0,atol=1e-12)
+    np.testing.assert_array_equal(session.geometry.fov_local_m[2:],before.fov_local_m[2:])
+    np.testing.assert_array_equal(session.geometry.center_scanner_m,before.center_scanner_m)
+    np.testing.assert_array_equal(session.geometry.rotation_local_to_scanner,before.rotation_local_to_scanner)
+    return deepcopy(session.plan['target'])
+
+
+def width_target(session,rotated):
+    # Use the exact numeric width factors already verified by c2a, rather
+    # than round a physical RF width to a mouse step. The Qt suite checks
+    # actual width-handle drag events separately.
+    assert session.can_resize_rf_width
+    g=session.geometry; width=session.plan['source']['rf_half_power_width_m']*(.8 if rotated else 1.25)
+    session.update_pose(center_m=g.center_scanner_m,frame=g.rotation_local_to_scanner,target_rf_width_m=width)
+    assert session.geometry.fov_local_m[2]==width
+    return deepcopy(session.plan['target'])
+
+
 def run_planned_queue(probe, paths, localizer_folder, monkeypatch):
     from common import task, planned_task, pulseq_planning as planning
     from common.constants import mri4all_defs
@@ -505,6 +539,9 @@ def run_planned_queue(probe, paths, localizer_folder, monkeypatch):
     from services.ui.pulseq_planning import PlanningSession
     from test_fov_position import write_spoiled_template
 
+    import os
+    width_resize = os.environ.get('MRI4ALL_REAL_PLANNED_WIDTH')=='1'
+    resize = width_resize or os.environ.get('MRI4ALL_REAL_PLANNED_RESIZE')=='1'
     dirs = checked_queue_layout(paths, probe)
     install_queue_paths(paths, monkeypatch, probe.root)
     acq, recon = probe.calls['acq'], probe.calls['recon']
@@ -527,6 +564,18 @@ def run_planned_queue(probe, paths, localizer_folder, monkeypatch):
     preset = lib.save_protocol(entry['id'], 'Planned GRE E2E', values)
     seed_dir = probe.root/'planned_e2e_snapshot'
     seed = prepare_snapshot(lib, entry['id'], preset['id'], seed_dir)
+    if width_resize:
+        from sequence_backend.fov_position import _source_geometry
+        from sequence_backend.slice_position import derive_slice_template
+        _,axis,offset=_source_geometry(seed_dir/'execution.seq',seed)
+        if offset!=0.:
+            centred=probe.root/'planned_e2e_centred'
+            derive_slice_template(seed_dir/'template.seq',centred,axis,0.)
+            entry=lib.import_template(centred/'template.seq')
+            preset=lib.save_protocol(entry['id'],'Centred GRE width E2E',values)
+            seed_dir=probe.root/'planned_e2e_centred_snapshot'
+            seed=prepare_snapshot(lib,entry['id'],preset['id'],seed_dir)
+        assert _source_geometry(seed_dir/'execution.seq',seed)[2]==0.
     seed_hashes, lib_hashes = hashes(seed_dir), hashes(lib.root)
     original_completed = set(completed.iterdir())
 
@@ -541,13 +590,21 @@ def run_planned_queue(probe, paths, localizer_folder, monkeypatch):
         folder = queue/name
         assert inside(folder, probe.root) and folder.is_dir()
         before = hashes(folder)
-        session = PlanningSession.open(folder, exam_id=exam.id, scan_id=scan_id)
+        session = PlanningSession.open(folder, exam_id=exam.id, scan_id=scan_id, suggest_limits=resize)
         assert session.plan['reference'] == binding
         gesture_target(session, rotated)
+        if resize:
+            resize_gesture_target(session,rotated)
+        if width_resize:
+            width_target(session,rotated)
         session.cancel()
         assert hashes(folder) == before
-        session = PlanningSession.open(folder, exam_id=exam.id, scan_id=scan_id)
+        session = PlanningSession.open(folder, exam_id=exam.id, scan_id=scan_id, suggest_limits=resize)
         target = gesture_target(session, rotated)
+        if resize:
+            target = resize_gesture_target(session,rotated)
+        if width_resize:
+            target=width_target(session,rotated)
         snapshot = session.commit()
         scan = task.read_task(folder)
         assert scan.id == scan_id and scan.scan_number == number and scan.parameters == values
@@ -560,10 +617,24 @@ def run_planned_queue(probe, paths, localizer_folder, monkeypatch):
         actual = snapshot['validation']['fov_position']
         np.testing.assert_allclose(actual['center_scanner_m'], target['center_scanner_m'], rtol=0, atol=1e-8)
         np.testing.assert_allclose(actual['logical_to_scanner'], target['logical_to_scanner'], rtol=0, atol=1e-8)
-        for key in ('recon_matrix', 'encoded_matrix', 'recon_fov_m', 'encoded_fov_m'):
-            assert snapshot['validation']['metadata'][key] == seed['validation']['metadata'][key]
+        if resize:
+            from sequence_backend import size_planning as sized
+            from sequence_backend.planned_snapshot import SIZE_PROFILE
+            assert snapshot['validation']['planning']['profile']==SIZE_PROFILE
+            spec=sized.plan_dimensions(session.plan)
+            sized.verify_final_metadata(session.plan['source'],snapshot['validation']['metadata'],spec)
+            assert snapshot['validation']['metadata']['recon_fov_m']!=seed['validation']['metadata']['recon_fov_m']
+            if width_resize:
+                assert target['target_rf_width_m']==spec.target_rf_width_m
+                assert snapshot['validation']['planning']['final_rf_half_power_width_m']!=session.plan['source']['rf_half_power_width_m']
+                assert snapshot['validation']['metadata']['recon_fov_m'][2]==seed['validation']['metadata']['recon_fov_m'][2]
+        else:
+            for key in ('recon_matrix', 'encoded_matrix', 'recon_fov_m', 'encoded_fov_m'):
+                assert snapshot['validation']['metadata'][key] == seed['validation']['metadata'][key]
         reopened = PlanningSession.open(folder, exam_id=exam.id, scan_id=scan_id)
         assert reopened.plan == snapshot['validation']['planning']['plan']
+        if resize:
+            assert reopened.offline_limits == session.offline_limits
         reopened.cancel()
         seq_hashes = hashes(folder/'seq')
         options = planned_task.planned_preview_options(snapshot, threads=1, timeout_s=900)

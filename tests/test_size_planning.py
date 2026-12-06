@@ -196,3 +196,67 @@ def test_v2_record_rejects_tampering(contract,bad):
     elif bad=='missing': del p['target']['read_phase_fov_m']
     elif bad=='v1': p=rigid
     with pytest.raises(ValueError): sized.validate_size_plan(p,s,ref)
+
+
+@pytest.mark.parametrize('frame',[np.eye(3),R0,np.diag([1.,-1.,-1.])])
+@pytest.mark.parametrize('factor',[.8,1.25])
+def test_rf_width_plan_dimensions_keep_third_encoding(frame,factor):
+    s=source(frame); original=deepcopy(s); width=s['rf_half_power_width_m']*factor
+    spec=sized.dimensions(s,[.075,.035],target_rf_width_m=width)
+    assert spec.target_recon_fov_m[2]==s['recon_fov_m'][2]
+    assert spec.target_encoded_fov_m[2]==s['encoded_fov_m'][2]
+    np.testing.assert_allclose(spec.logical_scale,[.8,.04/.035,1/factor],rtol=0,atol=1e-14)
+    assert spec.target_rf_width_m==width and s==original
+
+
+@pytest.mark.parametrize('bad',[0.,-1.,True,'0.005',np.nan,np.inf,[.005]])
+def test_rf_width_plan_dimensions_reject_invalid_width(bad):
+    with pytest.raises(ValueError): sized.dimensions(source(),[.06,.04],target_rf_width_m=bad)
+
+
+def test_rf_width_uses_original_not_target_centre(contract):
+    s,ref,rigid,_=contract
+    p=sized.create_size_plan(rigid,s,ref,target_read_phase_m=[.06,.04],target_rf_width_m=.0064,center_m=[.003,-.002,.005])
+    assert p['target']['target_rf_width_m']==.0064 and p['source']==s
+    p2=sized.update_size_plan(p,s,ref,center_m=[.004,-.001,.005],frame=TILT)
+    assert p2['target']['target_rf_width_m']==.0064
+    p3=sized.update_size_plan(p2,s,ref,target_rf_width_m=.00975)
+    assert sized.plan_dimensions(p3).logical_scale[2]==s['rf_half_power_width_m']/.00975
+    assert p['target']['target_rf_width_m']==.0064
+    assert sized.validate_size_plan(p3,s,ref)==p3['target']
+    bad=deepcopy(p3);bad['target']['target_rf_width_m']=None
+    with pytest.raises(ValueError): sized.validate_size_plan(bad,s,ref)
+    s2=dict(s,source_center_scanner_m=[0.,0.,.004]); assert not sized.can_resize_rf_width(s2)
+    with pytest.raises(ValueError,match='centred native slice'): sized.dimensions(s2,[.06,.04],target_rf_width_m=.0064)
+    # Non-centred sources may still use ordinary in-plane scaling.
+    assert sized.dimensions(s2,[.06,.04]).logical_scale[2]==1.
+
+
+@pytest.mark.parametrize('rotated',[False,True])
+@pytest.mark.parametrize('factor',[.8,1.25])
+def test_composed_rf_width_checks_scaled_normal_residual(rotated,factor):
+    s=source(); spec=sized.dimensions(s,[.075,.035],target_rf_width_m=s['rf_half_power_width_m']*factor)
+    a=FakeSequence(); a.k[2]=.002
+    r1=TILT if rotated else np.eye(3); b=deepcopy(a)
+    b.k=r1@np.diag(spec.logical_scale)@a.k
+    report=sized.verify_composed_kspace(a,b,spec,r1)
+    assert max(report['max_error_normalized'])<1e-12
+    b.k+=r1[:,2,None]*.01
+    with pytest.raises(ValueError,match='trajectory'): sized.verify_composed_kspace(a,b,spec,r1)
+
+
+@pytest.mark.parametrize('rotated',[False,True])
+@pytest.mark.parametrize('bad',[None,'status','target','source','native_width','final_width'])
+def test_rf_width_chain_keeps_two_existing_serialization_bounds(rotated,bad):
+    s=source(); spec=sized.dimensions(s,[.06,.04],target_rf_width_m=.0064)
+    r=dict(status='compiled_selective_geometry_preview_only',source_rf_width_m=spec.source_rf_width_m,
+        target_rf_width_m=spec.target_rf_width_m,rf_half_power_width_m=.0064*(1+2e-6))
+    final=r['rf_half_power_width_m']*(1+2e-6 if rotated else 1.)
+    if bad is None:
+        assert sized.verify_width_chain(s,spec,r,final,rotated=rotated)==final;return
+    if bad=='status':r['status']='compiled_inplane_preview_only'
+    elif bad=='target':r['target_rf_width_m']*=1.001
+    elif bad=='source':r['source_rf_width_m']*=1.001
+    elif bad=='native_width':r['rf_half_power_width_m']*=1.001
+    elif bad=='final_width':final*=1.001
+    with pytest.raises(ValueError): sized.verify_width_chain(s,spec,r,final,rotated=rotated)

@@ -7,7 +7,8 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 from services.ui.pulseq_pose_drag import (Camera, axis_gesture, nearest_handle,
-    plane_gesture, plane_handles, trackball_gesture)
+    plane_gesture, plane_handles, trackball_gesture,
+    plane_resize_handles, plane_resize_gesture, volume_resize_gesture)
 
 TILT = np.array([[1.,0.,0.],[0.,.8,-.6],[0.,.6,.8]])
 BASIS = [([1,0,0],[0,1,0]), ([-1,0,0],[0,1,0]),
@@ -153,3 +154,93 @@ def test_invalid_pointer_and_handle_hit_order():
     with pytest.raises(ValueError): nearest_handle(positions,[np.nan,1.])
     with pytest.raises(ValueError,match='behind'):
         camera(np.eye(3),translation=(0,0,-.35)).project([0,0,1])
+
+
+@pytest.mark.parametrize('h,v', BASIS)
+@pytest.mark.parametrize('index,sign', [(0,1),(0,-1),(1,1),(1,-1)])
+def test_resize_plane_signed_absolute(h,v,index,sign):
+    plane=Plane(h,v);g=geometry();axis=g.rotation_local_to_scanner[:,index]*sign
+    projected=plane.basis@(plane.basis.T@axis)
+    key=f'resize_{index}_{sign}'; handles=plane_resize_handles(g,plane)
+    start=plane.scanner_to_image_xy(g.center_scanner_m+axis*g.fov_local_m[index]/2)
+    if np.linalg.norm(projected)<.25:
+        assert key not in handles
+        with pytest.raises(ValueError,match='nearly normal'):
+            plane_resize_gesture(g,plane,index,sign,start)
+        return
+    np.testing.assert_allclose(handles[key],start,rtol=0,atol=1e-14)
+    gesture=plane_resize_gesture(g,plane,index,sign,start)
+    expected=g.fov_local_m[:2].copy();expected[index]+=.004
+    end=plane.scanner_to_image_xy(g.center_scanner_m+axis*(g.fov_local_m[index]/2+.002))
+    np.testing.assert_allclose(gesture(end),expected,rtol=0,atol=1e-15)
+    np.testing.assert_array_equal(gesture(start),g.fov_local_m[:2])
+    np.testing.assert_array_equal(g.fov_local_m,[.06,.04,.0078])
+    np.testing.assert_array_equal(g.rotation_local_to_scanner,TILT)
+    np.testing.assert_array_equal(g.center_scanner_m,[.003,-.002,.004])
+    crossed=plane.scanner_to_image_xy(g.center_scanner_m-axis*.001)
+    with pytest.raises(ValueError,match='positive'): gesture(crossed)
+
+
+@pytest.mark.parametrize('index,sign', [(0,1),(0,-1),(1,1),(1,-1)])
+def test_resize_volume_uses_existing_perspective_axis(index,sign):
+    g=geometry();cam=camera(rotation=np.eye(3));axis=g.rotation_local_to_scanner[:,index]*sign
+    face=g.center_scanner_m+axis*g.fov_local_m[index]/2
+    gesture=volume_resize_gesture(g,cam,index,sign,cam.project(face))
+    expected=g.fov_local_m[:2].copy();expected[index]-=.006
+    np.testing.assert_allclose(gesture(cam.project(face-axis*.003)),expected,rtol=0,atol=1e-15)
+    np.testing.assert_array_equal(gesture(cam.project(face)),g.fov_local_m[:2])
+    with pytest.raises(ValueError,match='positive'):
+        gesture(cam.project(g.center_scanner_m-axis*.001))
+
+
+@pytest.mark.parametrize('index,sign', [(2,1),(2,-1),(0,0),(-1,1)])
+def test_resize_rejects_slice_and_invalid_faces(index,sign):
+    g=geometry();plane=Plane(*BASIS[0]);cam=camera()
+    with pytest.raises(ValueError): plane_resize_gesture(g,plane,index,sign,[10.,10.])
+    with pytest.raises(ValueError): volume_resize_gesture(g,cam,index,sign,[100.,100.])
+
+
+def test_resize_quantizes_only_changed_delta():
+    g=geometry(frame=np.eye(3));g.fov_local_m[0]=.060000000000123
+    plane=Plane(*BASIS[0]);start=plane_resize_handles(g,plane)['resize_0_1']
+    gesture=plane_resize_gesture(g,plane,0,1,start)
+    np.testing.assert_array_equal(gesture(start),g.fov_local_m[:2])
+    np.testing.assert_array_equal(gesture(start+[.00001/plane.spacing[0],0]),g.fov_local_m[:2])
+    expected=g.fov_local_m[:2].copy();expected[0]+=.0001
+    np.testing.assert_array_equal(gesture(start+[.00006/plane.spacing[0],0]),expected)
+
+
+@pytest.mark.parametrize('sign',[-1,1])
+@pytest.mark.parametrize('frame',[TILT,np.diag([1.,-1.,-1.])])
+def test_rf_width_plane_resize_preserves_read_phase_and_centre(sign,frame):
+    g=geometry(frame=frame); plane=Plane(*BASIS[2]);axis=frame[:,2]*sign
+    start=plane.scanner_to_image_xy(g.center_scanner_m+axis*g.fov_local_m[2]/2)
+    handles=plane_resize_handles(g,plane,include_width=True)
+    np.testing.assert_array_equal(handles[f'resize_2_{sign}'],start)
+    assert f'resize_2_{sign}' not in plane_resize_handles(g,plane)
+    gesture=plane_resize_gesture(g,plane,2,sign,start,include_width=True)
+    end=plane.scanner_to_image_xy(g.center_scanner_m+axis*(g.fov_local_m[2]/2+.001))
+    expected=g.fov_local_m.copy(); expected[2]+=.002
+    np.testing.assert_array_equal(gesture(end),expected)
+    np.testing.assert_array_equal(gesture(start),g.fov_local_m)
+    np.testing.assert_array_equal(g.fov_local_m,[.06,.04,.0078])
+
+
+@pytest.mark.parametrize('sign',[-1,1])
+def test_rf_width_volume_resize_preserves_other_components(sign):
+    g=geometry();cam=camera(rotation=np.eye(3));axis=g.rotation_local_to_scanner[:,2]*sign
+    face=g.center_scanner_m+axis*g.fov_local_m[2]/2
+    gesture=volume_resize_gesture(g,cam,2,sign,cam.project(face),include_width=True)
+    expected=g.fov_local_m.copy();expected[2]+=.002
+    np.testing.assert_array_equal(gesture(cam.project(face+axis*.001)),expected)
+    with pytest.raises(ValueError,match='positive'):
+        gesture(cam.project(g.center_scanner_m-axis*.001))
+    np.testing.assert_array_equal(gesture(cam.project(face)),g.fov_local_m)
+
+
+def test_width_faces_omitted_when_normal_to_localizer_plane():
+    g=geometry(frame=np.eye(3));plane=Plane(*BASIS[0])
+    handles=plane_resize_handles(g,plane,include_width=True)
+    assert set(handles)==set(plane_resize_handles(g,plane))
+    with pytest.raises(ValueError,match='nearly normal'):
+        plane_resize_gesture(g,plane,2,1,[5.,5.],include_width=True)

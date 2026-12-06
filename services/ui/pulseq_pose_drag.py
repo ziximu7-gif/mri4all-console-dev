@@ -1,7 +1,8 @@
 """Physical rigid-pose gestures, independent of Qt and sequence compilation.
 
 Every gesture uses the absolute pose captured on mouse-down. Screen/view
-coordinates are input only; no Euler round-trip, image resampling or scaling.
+coordinates are input only; no Euler round-trip or image resampling.
+Resize gestures edit only logical read/phase FOV, about the fixed centre.
 """
 from __future__ import annotations
 
@@ -219,3 +220,77 @@ def nearest_handle(positions, xy, *, radius_px=14.):
         if d<=distance and (best is None or d<distance):
             best,distance = key,d
     return best
+
+
+RESIZE_STEP_M = .0001  # 0.1 mm UI increments; never quantize rigid poses.
+
+
+def resize_face_specs(*, include_width=False):
+    return tuple((f'resize_{axis}_{sign}', axis, sign)
+                 for axis in range(3 if include_width else 2) for sign in (-1,1))
+
+
+def _resize_axis(geometry, axis_index, sign, *, include_width=False):
+    if axis_index not in range(3 if include_width else 2) or sign not in (-1,1):
+        raise ValueError('Resize face is not enabled')
+    center, frame = _pose(geometry)
+    sizes = _finite(geometry.fov_local_m, (3,), 'FOV').copy()
+    if np.any(sizes <= 0):
+        raise ValueError('Expected positive FOV')
+    return center, _unit(frame[:,axis_index], 'resize axis')*sign, sizes if include_width else sizes[:2]
+
+
+def _resized(sizes, axis_index, displacement):
+    # Full size changes twice as fast as the dragged face (centre fixed).
+    # Quantize only the DELTA, preserving the exact mouse-down dimensions.
+    delta = 2.*float(displacement)
+    if not np.isfinite(delta):
+        raise ValueError('Invalid resize displacement')
+    result = sizes.copy()
+    result[axis_index] += round(delta/RESIZE_STEP_M)*RESIZE_STEP_M
+    if not np.all(np.isfinite(result)) or np.any(result<=0):
+        raise ValueError('FOV must remain positive; faces cannot cross the centre')
+    return result
+
+
+def _project_axis(plane, axis):
+    h = _unit(plane.horizontal_scanner,'horizontal image axis')
+    v = _unit(plane.vertical_scanner,'vertical image axis')
+    projected = h*np.dot(h,axis) + v*np.dot(v,axis)
+    if np.linalg.norm(projected)<.25:
+        raise ValueError('Resize axis nearly normal to this plane; use another view or numeric FOV')
+    return projected
+
+
+def plane_resize_handles(geometry, plane, *, include_width=False):
+    """Project the actual in-plane face centres onto signed native images."""
+    positions = {}
+    for key, index, sign in resize_face_specs(include_width=include_width):
+        center, axis, sizes = _resize_axis(geometry,index,sign,include_width=include_width)
+        try:
+            _project_axis(plane,axis)
+        except ValueError:
+            continue
+        positions[key] = _finite(plane.scanner_to_image_xy(center+axis*sizes[index]/2), (2,), 'face point')
+    return positions
+
+
+def plane_resize_gesture(geometry, plane, axis_index, sign, start_xy, *, include_width=False):
+    _, axis, sizes = _resize_axis(geometry,axis_index,sign,include_width=include_width)
+    projected = _project_axis(plane,axis)
+    denominator = float(projected@projected)
+    start = _finite(plane.image_xy_to_scanner_m(_finite(start_xy,(2,), 'start image point')),(3,), 'start scanner point')
+    def resize(xy):
+        now = _finite(plane.image_xy_to_scanner_m(_finite(xy,(2,), 'image point')),(3,), 'scanner point')
+        return _resized(sizes,axis_index,float((now-start)@projected)/denominator)
+    return resize
+
+
+def volume_resize_gesture(geometry, camera, axis_index, sign, start_xy, *, include_width=False):
+    """Reuse perspective ray/axis picking, with a logical rather than scanner axis."""
+    center, axis, sizes = _resize_axis(geometry,axis_index,sign,include_width=include_width)
+    first = closest_axis_parameter(camera,start_xy,center,axis)
+    def resize(xy):
+        now = closest_axis_parameter(camera,xy,center,axis)
+        return _resized(sizes,axis_index,now-first)
+    return resize

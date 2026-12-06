@@ -158,3 +158,37 @@ The log did not include the changed definition key; the real VM regression
 remains the authority on the cause and success of the fix. Run
 `tests/test_inplane_scaling.py` (including the new real slice derivation test),
 then `tests/test_size_planning_real.py` and the existing plan/snapshot tests.
+
+## Phase 4.3e4c2b: RF spectral width in the existing size plan
+
+Requires c1b2_unified, c1c_fix1 and c2a_fix2. Do not apply superseded c1b2.
+The existing v2 size/pose profile now accepts one optional target field,
+`target_rf_width_m`. Old v1 and v2 records with no field retain their exact
+shape, meaning and checks; an explicit width must be finite and positive.
+Older software rejects the extended record rather than silently ignoring it.
+The immutable source description remains unchanged (including its original
+RF width and old rigid capability flags). The controller derives eligibility
+from the original source centre; the compiler re-audits the actual RF carriers.
+A non-centred source remains eligible for rigid and in-plane plans only.
+This is not a generic slab/multislice or nonselective sequence transform.
+
+`compile_plan` and `commit_plan` remain the common public entry points. The
+existing size adapter forwards the optional RF width to the verified c2a
+scaler, and then positions/rotates the result with the same rigid compiler.
+`verify_width_chain` compares the actual native scaled RF width using c2a's
+reciprocal writer bound and compares the final positioned/rotated width to
+that audited native width using the existing rigid width check. For ADC
+trajectory verification only the normal residual scales with the RF gradient;
+the encoded third extent remains unchanged. This does not reinterpret RF
+spectral width as nominal thickness, measured Bloch width or MRD encoding FOV.
+The physical TE/TR and duration bound remains 1 ns. Existing trajectory,
+waveform, receiver-offset and offline gradient limits remain in force.
+
+There is no new snapshot layout, receipt, transaction or queue mode. The
+same 11 committed files bind original bytes, reports and final execution.
+The linked derivation records the native scaling status and source/target RF
+width when the new field is present. Reopening retains the exact prescription
+and recompiles from the original archive. Reset restores the opening plan;
+Cancel never writes; Apply never schedules. The prior 11-file provenance
+policy continues (intermediate bytes verified during compilation, not stored).
+This extension is simulation only, not T510 authorization.
