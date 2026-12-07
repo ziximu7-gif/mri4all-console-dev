@@ -4,20 +4,42 @@ from uuid import uuid4
 
 from PyQt5 import uic
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox, QTreeWidgetItem
+from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox, QTreeWidgetItem, QInputDialog
 
 from common.constants import mri4all_paths
 from sequence_backend.library import SequenceLibrary
 from sequence_backend.snapshot import prepare_snapshot
 from sequence_backend import fid_profile as fid
+from sequence_backend.library import NATIVE_ENTRY_KIND
 from .protocol_editor import ProtocolEditor
 from .sequence_worker import LibraryWorker
+
+
+def _definition_scalar(value):
+    if isinstance(value, (list, tuple)):
+        if len(value) != 1:
+            return None
+        value = value[0]
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _columns(record, preset=None):
     name = preset['name'] if preset is not None else record['name']
     if fid.is_fid(record):
         return [name, 'Non-imaging', 'N/A', 'N/A']
+    if record.get('entry_kind') == NATIVE_ENTRY_KIND:
+        generation = preset['validation'] if preset is not None else record['default_generation']
+        definitions = generation['files'][0].get('definitions', {})
+        matrix = definitions.get('Matrix')
+        matrix_text = (' x '.join(str(int(v)) for v in matrix)
+                       if isinstance(matrix, (list, tuple)) and len(matrix) == 3 else 'N/A')
+        te, tr = _definition_scalar(definitions.get('TE')), _definition_scalar(definitions.get('TR'))
+        return [name, matrix_text,
+                f'{te * 1000:.3f}' if te is not None else 'N/A',
+                f'{tr * 1000:.3f}' if tr is not None else 'N/A']
     matrix = ' x '.join(map(str, record['metadata']['recon_matrix']))
     timing = (preset['validation']['physical_timing_s'] if preset is not None
               else record['default_materialization']['physical_timing_s'])
@@ -39,6 +61,7 @@ class ProtocolBrowser(QDialog):
         self._records = {}
         self._protocols = {}
         self.importButton.clicked.connect(self.import_clicked)
+        self.nativeButton.clicked.connect(self.add_native_clicked)
         self.refreshButton.clicked.connect(self.refresh)
         self.deleteButton.clicked.connect(self.delete_clicked)
         self.editButton.clicked.connect(self.edit_clicked)

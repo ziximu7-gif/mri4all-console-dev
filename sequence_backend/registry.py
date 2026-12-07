@@ -45,8 +45,9 @@ def official_pypulseq():
     return pp
 
 
-def preflight(data: bytes, *, allow_soft_delay: bool = False) -> tuple[tuple[int, int, int], dict[str, float]]:
-    """Only gate the file header and extension subset; PyPulseq parses events."""
+def preflight(data: bytes, *, allow_soft_delay: bool = False,
+              allow_pypulseqpp_151: bool = False) -> tuple[tuple[int, int, int], dict[str, float]]:
+    """Gate Pulseq headers/extensions; 1.5.1 is opt-in and parsed by PyPulseqPP."""
     if not data or len(data) > MAX_FILE_BYTES:
         raise ImportRejected('Empty file or file exceeds the initial 64 MiB limit')
     try:
@@ -126,7 +127,7 @@ def preflight(data: bytes, *, allow_soft_delay: bool = False) -> tuple[tuple[int
     if set(version) != {'major', 'minor', 'revision'}:
         raise ImportRejected('Missing or incomplete [VERSION]')
     v = tuple(version[k] for k in ('major', 'minor', 'revision'))
-    if v not in SUPPORTED_FORMATS:
+    if v not in SUPPORTED_FORMATS and not (allow_pypulseqpp_151 and v == (1, 5, 1)):
         raise ImportRejected(f'File version {v} is not enabled; do not rewrite its header')
     if not {'VERSION', 'DEFINITIONS', 'BLOCKS'} <= set(sections):
         raise ImportRejected('Required sections missing')
@@ -179,10 +180,24 @@ def jsonable(value):
     raise ImportRejected('Unsupported metadata type: ' + type(value).__name__)
 
 
-def inspect_bytes(data: bytes) -> dict:
-    version, rasters = preflight(data)
-    pp = official_pypulseq()
+def inspect_bytes(data: bytes, *, allow_pypulseqpp_151: bool = False) -> dict:
+    version, rasters = preflight(data, allow_pypulseqpp_151=allow_pypulseqpp_151)
     import numpy as np
+
+    # PyPulseq 1.5.0.post2 deliberately rejects newer revisions. Native
+    # PyPulseqPP 0.0.58 writes 1.5.1, so use its matching reader only when the
+    # caller explicitly opts into that native format. Do not downgrade headers.
+    if version == (1, 5, 1):
+        if not allow_pypulseqpp_151:
+            raise ImportRejected('Pulseq 1.5.1 inspection requires explicit PyPulseqPP opt-in')
+        from .soft_delay import provider as pypulseqpp_provider
+        pp = pypulseqpp_provider()
+        parser_name = 'pypulseqpp'
+        parser_version = md.version('pypulseqpp')
+    else:
+        pp = official_pypulseq()
+        parser_name = 'pypulseq'
+        parser_version = PACKAGE_VERSION
 
     # check_timing uses seq.system's rasters. Match the FILE, not T510.
     system = pp.Opts(**{RASTERS[k]: v for k, v in rasters.items()},
@@ -219,7 +234,26 @@ def inspect_bytes(data: bytes) -> dict:
                         if not np.all(np.isfinite(values)):
                             raise ImportRejected(f'Non-finite gradient waveform in block {i}')
                 if b.label is not None:
-                    labels.update(str(l.label) for l in b.label.values())
+                    # PHASE_4_5E3A2A_FIX2_PYPULSEQPP_LABEL_LIST
+                    # PyPulseq exposes labels as a mapping; PyPulseqPP decodes
+                    # the same Pulseq extension chain as a list of LabelEvent.
+                    label_events = b.label
+                    values = getattr(label_events, "values", None)
+                    if callable(values):
+                        label_events = values()
+                    try:
+                        label_iterator = iter(label_events)
+                    except TypeError as exc:
+                        raise ImportRejected(
+                            f"Invalid label container in block {i}"
+                        ) from exc
+                    for label_event in label_iterator:
+                        label_name = getattr(label_event, "label", None)
+                        if not isinstance(label_name, str) or not label_name:
+                            raise ImportRejected(
+                                f"Invalid label event in block {i}"
+                            )
+                        labels.add(label_name)
                 if b.adc is not None:
                     a = b.adc
                     n, dwell = int(a.num_samples), float(a.dwell)
@@ -242,7 +276,7 @@ def inspect_bytes(data: bytes) -> dict:
         'sha256': hashlib.sha256(data).hexdigest(),
         'file_size_bytes': len(data),
         'pulseq_format': '.'.join(map(str, version)),
-        'parser': {'name': 'pypulseq', 'version': PACKAGE_VERSION},
+        'parser': {'name': parser_name, 'version': parser_version},
         'definitions_as_parsed': definitions,
         'raster_s': rasters,
         'duration_s': duration,
@@ -270,8 +304,8 @@ def inspect_bytes(data: bytes) -> dict:
     }
 
 
-def inspect_file(source: Path) -> dict:
-    return inspect_bytes(read_bytes(source))
+def inspect_file(source: Path, *, allow_pypulseqpp_151: bool = False) -> dict:
+    return inspect_bytes(read_bytes(source), allow_pypulseqpp_151=allow_pypulseqpp_151)
 
 
 def register_file(source: Path, library: Path, *, research_only: bool = False) -> Path:

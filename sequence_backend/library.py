@@ -25,6 +25,7 @@ from . import fid_profile as fid, parameter_schema as typed
 
 SCHEMA_VERSION = 1
 ENTRY_KIND = "soft_delay_template"
+NATIVE_ENTRY_KIND = "pypulseqpp_native"
 # An experimental software admission threshold, not a scanner safety limit.
 TIMING_TOLERANCE_S = 1e-6
 _ID = re.compile(r"[0-9a-f]{64}")
@@ -126,7 +127,7 @@ def validate_execution(path: Path, materialization: dict, template_id: str) -> d
 
 
 def _parameter_values(template, overrides):
-    if fid.is_fid(template):
+    if fid.is_fid(template) or template.get('entry_kind') == NATIVE_ENTRY_KIND:
         return typed.select_values(template['parameters'], overrides)
     _require(isinstance(overrides, Mapping), 'Parameters must be a mapping in seconds')
     _require(all(isinstance(value, Real) and not isinstance(value, bool)
@@ -141,6 +142,64 @@ def _protocol_name(name):
     _require(not any(ord(char) < 32 or ord(char) == 127 for char in name),
              'Protocol name must not contain control characters')
     return name.strip()
+
+
+def _native_template_id(sequence_name, provider_version, files):
+    identity = {
+        'provider': 'pypulseqpp',
+        'provider_version': provider_version,
+        'sequence_name': sequence_name,
+        'files': [
+            {'name': item['name'], 'sha256': item['sha256'],
+             'size_bytes': item['size_bytes']}
+            for item in files
+        ],
+    }
+    encoded = json.dumps(identity, sort_keys=True, separators=(',', ':'),
+                         allow_nan=False).encode('utf-8')
+    return _digest(encoded)
+
+
+def _check_native_entry(record, entry, template_id):
+    from . import pypulseqpp_adapter as native
+    _require(record['schema_version'] == 1
+             and record['entry_kind'] == NATIVE_ENTRY_KIND
+             and record['id'] == template_id
+             and record['status'] == 'registered_for_editing'
+             and record['provider'] == 'pypulseqpp'
+             and record['provider_version'] == native.PROVIDER_VERSION
+             and record['sequence_name'] in native.list_sequences(),
+             'Invalid PyPulseqPP native template manifest')
+    schema = native.describe(record['sequence_name'])
+    _require(record['parameters'] == schema['parameters'],
+             'Native parameter schema differs from the installed provider')
+    files = record['files']
+    _require(isinstance(files, list) and files
+             and files[0]['name'] == 'sequence.seq'
+             and record['default_generation']['files'] == files
+             and record['default_parameter_values'] ==
+                 record['default_generation']['parameter_values'],
+             'Invalid Native sequence file manifest')
+    names = set()
+    for item in files:
+        name = item['name']
+        _require(isinstance(name, str) and Path(name).name == name
+                 and name.endswith('.seq') and name not in names,
+                 'Invalid Native sequence-chain file name')
+        names.add(name)
+        path = entry / name
+        _require(path.is_file() and not path.is_symlink(),
+                 'Missing Native sequence-chain file: ' + name)
+        data = read_bytes(path)
+        _require(_digest(data) == item['sha256']
+                 and len(data) == item['size_bytes'],
+                 'Native sequence-chain file hash/size mismatch: ' + name)
+    _require(_native_template_id(record['sequence_name'], record['provider_version'], files)
+             == template_id, 'Native template identity mismatch')
+    _require(record['verification']['hardware'] == 'not_checked'
+             and record['default_generation']['status'] == 'offline_candidate_only',
+             'Native template must remain an offline candidate')
+    json.dumps(record, allow_nan=False)
 
 
 class SequenceLibrary:
@@ -163,12 +222,17 @@ class SequenceLibrary:
         _require(entry.is_dir() and not entry.is_symlink(),
                  f'Template not found: {template_id}')
         source, manifest = entry / 'sequence.seq', entry / 'protocol.json'
-        _require(not source.is_symlink() and not manifest.is_symlink()
-                 and manifest.is_file(), f'Incomplete template: {template_id}')
-        _require(_digest(read_bytes(source)) == template_id,
-                 f'Template hash mismatch: {template_id}')
+        _require(not manifest.is_symlink() and manifest.is_file(),
+                 f'Incomplete template manifest: {template_id}')
         try:
             record = json.loads(manifest.read_text(encoding='utf-8'))
+            if record.get('entry_kind') == NATIVE_ENTRY_KIND:
+                _check_native_entry(record, entry, template_id)
+                return record
+            _require(not source.is_symlink() and source.is_file(),
+                     f'Incomplete template sequence: {template_id}')
+            _require(_digest(read_bytes(source)) == template_id,
+                     f'Template hash mismatch: {template_id}')
             if record.get('schema_version') == fid.SCHEMA_VERSION or record.get('entry_kind') == fid.ENTRY_KIND:
                 fid.check_template(record, source, template_id)
                 json.dumps(record, allow_nan=False)
@@ -261,6 +325,49 @@ class SequenceLibrary:
             staging.rename(target)
         return self.get(template_id)
 
+    def import_native(self, sequence_name):
+        """Generate and register one installed PyPulseqPP sequence offline."""
+        from . import pypulseqpp_adapter as native
+        schema = native.describe(sequence_name)
+        with tempfile.TemporaryDirectory(prefix='mri4all-native-template-') as tmp:
+            stage = Path(tmp)
+            report = native.generate(sequence_name, {}, stage / 'sequence.seq')
+            files = report['files']
+            _require(files and files[0]['name'] == 'sequence.seq',
+                     'Native generator did not emit its primary sequence file')
+            template_id = _native_template_id(sequence_name, native.PROVIDER_VERSION, files)
+            target = self._entry_path(template_id)
+            if target.exists() or target.is_symlink():
+                return self.get(template_id)
+            record = {
+                'schema_version': 1, 'entry_kind': NATIVE_ENTRY_KIND,
+                'id': template_id, 'name': sequence_name,
+                'source_name': 'pypulseqpp:' + sequence_name,
+                'source_format': files[0]['pulseq_format'],
+                'provider': 'pypulseqpp', 'provider_version': native.PROVIDER_VERSION,
+                'sequence_name': sequence_name, 'parameters': schema['parameters'],
+                'default_parameter_values': report['parameter_values'],
+                'files': files, 'default_generation': report,
+                'verification': report['verification'],
+                'status': 'registered_for_editing',
+            }
+            self.root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.staging-native-', dir=self.root) as staging_dir:
+                staging = Path(staging_dir) / 'entry'
+                staging.mkdir()
+                for item in files:
+                    name = item['name']
+                    _require(Path(name).name == name and name.endswith('.seq'),
+                             'Native generator emitted an unsafe file name')
+                    (staging / name).write_bytes((stage / name).read_bytes())
+                (staging / 'protocol.json').write_text(
+                    json.dumps(record, indent=2, allow_nan=False, ensure_ascii=False) + '\n',
+                    encoding='utf-8')
+                if target.exists() or target.is_symlink():
+                    return self.get(template_id)
+                staging.rename(target)
+        return self.get(template_id)
+
     def prepare_execution(self, template_id, overrides, output):
         """Publish a verified, fixed execution directory, not a scan authorization.
 
@@ -269,6 +376,8 @@ class SequenceLibrary:
         protocol or earlier preview is never a substitute for these checks.
         """
         template = self.get(template_id)
+        _require(template.get('entry_kind') != NATIVE_ENTRY_KIND,
+                 'Native sequence snapshots are not enabled in this phase; use offline protocol validation')
         values = _parameter_values(template, overrides)
         is_fid = fid.is_fid(template)
         output = Path(output).absolute()
@@ -316,6 +425,17 @@ class SequenceLibrary:
 
     def preview(self, template_id, overrides):
         """Validate a parameter selection without retaining another waveform file."""
+        template = self.get(template_id)
+        if template.get('entry_kind') == NATIVE_ENTRY_KIND:
+            from . import pypulseqpp_adapter as native
+            values = _parameter_values(template, overrides)
+            with tempfile.TemporaryDirectory(prefix='mri4all-native-preview-') as tmp:
+                report = native.generate(template['sequence_name'], values,
+                                         Path(tmp) / 'execution.seq')
+            _require(report['parameter_values'] == values,
+                     'Native generator resolved parameters differently')
+            report['template_id'] = template_id
+            return report
         with tempfile.TemporaryDirectory(prefix='mri4all-protocol-preview-') as tmp:
             return self.prepare_execution(template_id, overrides, Path(tmp) / 'execution')
 
@@ -338,6 +458,21 @@ class SequenceLibrary:
             record = json.loads(path.read_text(encoding='utf-8'))
             template = self.get(template_id)
             validation = record['validation']
+            if template.get('entry_kind') == NATIVE_ENTRY_KIND:
+                _require(record['schema_version'] == 1
+                         and record['entry_kind'] == NATIVE_ENTRY_KIND
+                         and record['template_id'] == template_id
+                         and record['id'] == protocol_id
+                         and record['status'] == 'saved_for_editing'
+                         and _protocol_name(record['name']) == record['name']
+                         and _parameter_values(template, record['parameter_values']) == record['parameter_values']
+                         and validation['entry_kind'] == NATIVE_ENTRY_KIND
+                         and validation['template_id'] == template_id
+                         and validation['parameter_values'] == record['parameter_values']
+                         and validation['verification']['hardware'] == 'not_checked',
+                         'Invalid saved Native protocol')
+                json.dumps(record, allow_nan=False)
+                return record
             if fid.is_fid(template):
                 _require(_protocol_name(record['name']) == record['name'], 'Invalid saved protocol name')
                 fid.check_preset(record, template, protocol_id, self._entry_path(template_id) / 'sequence.seq')
@@ -391,10 +526,18 @@ class SequenceLibrary:
         for existing in self.list_protocols(template_id):
             _require(existing['id'] == protocol_id or existing['name'].casefold() != name.casefold(),
                      'A protocol with this name already exists for the template')
+        template = self.get(template_id)
         validation = self.preview(template_id, overrides)
         identifier = protocol_id if protocol_id is not None else uuid4().hex
         path = self._protocol_path(template_id, identifier)
-        if fid.is_fid(validation):
+        if template.get('entry_kind') == NATIVE_ENTRY_KIND:
+            record = {
+                'schema_version': 1, 'entry_kind': NATIVE_ENTRY_KIND,
+                'id': identifier, 'template_id': template_id, 'name': name,
+                'parameter_values': validation['parameter_values'],
+                'validation': validation, 'status': 'saved_for_editing',
+            }
+        elif fid.is_fid(validation):
             record = {
                 'schema_version': fid.SCHEMA_VERSION, 'profile': fid.PROFILE,
                 'id': identifier, 'template_id': template_id, 'name': name,
