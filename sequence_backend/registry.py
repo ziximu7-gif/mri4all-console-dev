@@ -61,11 +61,14 @@ def preflight(data: bytes, *, allow_soft_delay: bool = False,
     version = {}
     rasters = {}
     definition_keys = set()
+    required_extensions = set()
     extension_types = set()
     extension_names = set()
     allowed_extensions = {'LABELSET', 'LABELINC'}
     if allow_soft_delay:
         allowed_extensions.add('DELAYS')
+    if allow_pypulseqpp_151:
+        allowed_extensions.update({'DELAYS', 'ROTATIONS', 'RF_SHIMS'})
     extension_links = {}
     for raw in content.splitlines():
         line = raw.split('#', 1)[0].strip()
@@ -104,6 +107,10 @@ def preflight(data: bytes, *, allow_soft_delay: bool = False,
             if parts[0] in definition_keys:
                 raise ImportRejected('Duplicate definition: ' + parts[0])
             definition_keys.add(parts[0])
+            if parts[0] == 'RequiredExtensions':
+                if len(parts) < 2:
+                    raise ImportRejected('Empty RequiredExtensions definition')
+                required_extensions.update(parts[1:])
             if parts[0] in RASTERS:
                 if len(parts) != 2 or parts[0] in rasters:
                     raise ImportRejected('Invalid or duplicate raster: ' + parts[0])
@@ -126,6 +133,9 @@ def preflight(data: bytes, *, allow_soft_delay: bool = False,
             extension_links[i] = (kind, nxt)
     if set(version) != {'major', 'minor', 'revision'}:
         raise ImportRejected('Missing or incomplete [VERSION]')
+    missing_required_extensions = required_extensions - extension_names
+    if missing_required_extensions:
+        raise ImportRejected('RequiredExtensions are not declared: ' + ', '.join(sorted(missing_required_extensions)))
     v = tuple(version[k] for k in ('major', 'minor', 'revision'))
     if v not in SUPPORTED_FORMATS and not (allow_pypulseqpp_151 and v == (1, 5, 1)):
         raise ImportRejected(f'File version {v} is not enabled; do not rewrite its header')
@@ -133,8 +143,12 @@ def preflight(data: bytes, *, allow_soft_delay: bool = False,
         raise ImportRejected('Required sections missing')
     if not sections.index('VERSION') < sections.index('DEFINITIONS') < sections.index('BLOCKS'):
         raise ImportRejected('Initial importer requires VERSION, DEFINITIONS, BLOCKS in that order')
-    if 'DELAYS' in extension_names and v != (1, 5, 0):
-        raise ImportRejected('Soft Delay extension requires enabled Pulseq 1.5.0')
+    if 'DELAYS' in extension_names and not (
+            v == (1, 5, 0) or (allow_pypulseqpp_151 and v == (1, 5, 1))):
+        raise ImportRejected('Soft Delay extension requires Pulseq 1.5.0 or opted-in native 1.5.1')
+    native_extensions = extension_names & {'ROTATIONS', 'RF_SHIMS'}
+    if native_extensions and not (allow_pypulseqpp_151 and v == (1, 5, 1)):
+        raise ImportRejected('Native extension ROTATIONS/RF_SHIMS requires opted-in PyPulseqPP 1.5.1')
     if 'DELAYS' in sections:
         raise ImportRejected('Legacy [DELAYS] not supported in these formats')
     if set(rasters) != set(RASTERS):

@@ -24,9 +24,12 @@ BlockDurationRaster 1e-5
 [BLOCKS]
 1 1 0 0 0 0 0 1
 [EXTENSIONS]
-1 2 1 0
+1 2 1 2
+2 1 1 0
 extension DELAYS 2
 1 0 -4190 1 TE
+extension LABELSET 1
+1 1 1
 '''
 
 
@@ -48,8 +51,8 @@ def test_template_only_gate():
     HEADER.replace('revision 0', 'revision 1'),
     HEADER.replace('extension DELAYS', 'extension TRIGGERS'),
     HEADER.replace('extension DELAYS 2', 'extension DELAYS 2\nextension DELAYS 3'),
-    HEADER.replace('1 2 1 0', '1 2 1 1'),
-    HEADER.replace('[DEFINITIONS]', '[DEFINITIONS]\nRequiredExtensions DELAYS'),
+    HEADER.replace('1 2 1 2', '1 2 1 1'),
+    HEADER.replace('[DEFINITIONS]', '[DEFINITIONS]\nRequiredExtensions UNKNOWN'),
     HEADER.replace('[BLOCKS]', '[GRADIENTS]\n[BLOCKS]'),
 ])
 def test_reject_unsupported_template(bad):
@@ -62,6 +65,14 @@ def test_json_null_for_unbounded_limit():
     assert rows[1]['max_s'] is None
     assert json.loads(json.dumps(rows, allow_nan=False)) == rows
     assert select_values(rows, {'TE': .006}) == {'TE': .006, 'TR': .01619}
+
+
+def test_declared_required_extensions_are_allowed():
+    data = HEADER.replace(
+        '[DEFINITIONS]',
+        '[DEFINITIONS]\nRequiredExtensions DELAYS LABELSET',
+    )
+    assert template_header(data.encode())['block_duration_raster'] == 1e-5
 
 
 @pytest.mark.parametrize('overrides', [

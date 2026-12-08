@@ -7,6 +7,7 @@ GRE with trapezoids and one ADC per excitation. No scanner approval.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import hashlib
 import importlib.metadata as md
 import json
@@ -48,13 +49,16 @@ def template_header(data):
     text = data.decode('utf-8')
     require(re.search(r'(?m)^\s*extension\s+DELAYS\s+\d+\s*$', text) is not None,
             'No Soft Delay extension declared')
+    extension_names = set(re.findall(r'(?m)^\s*extension\s+([A-Z_]+)\s+\d+\s*$', text))
+    require(bool(extension_names & {'LABELSET', 'LABELINC'}),
+            'No Label Extension declared; require LABELSET and/or LABELINC')
     # This gate is deliberately narrower than a general Pulseq parser.
     sections = set(re.findall(r'(?m)^\s*\[([^\]\r\n]+)\]\s*$', text))
     require(sections <= {'VERSION', 'DEFINITIONS', 'BLOCKS', 'RF', 'TRAP',
                          'ADC', 'EXTENSIONS', 'SHAPES', 'SIGNATURE'},
             'Initial Soft Delay worker supports only the reference trapezoid GRE subset')
-    require(not re.search(r'(?m)^\s*(RequiredExtensions|CustomLabels)\s+', text),
-            'Explicit required extensions/custom labels are not enabled in this profile')
+    require(not re.search(r'(?m)^\s*CustomLabels\s+', text),
+            'Custom label names are not enabled in this profile')
     return {RASTERS[k]: v for k, v in rasters.items()}
 
 
@@ -181,9 +185,19 @@ def _measure_single_plane_gre(seq):
     return dict(TE=float(np.median(te)), TR=float(np.median(tr))), (k, exc, np.asarray(ref), adc_times)
 
 
+def _event_list(value):
+    if value is None:
+        return []
+    if isinstance(value, Mapping):
+        return list(value.values())
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
 def labels_in_block(block):
-    labels = block.label
-    return [] if not labels else [(str(l.type), str(l.label), int(l.value)) for l in labels.values()]
+    return [(str(label.type), str(label.label), int(label.value))
+            for label in _event_list(getattr(block, 'label', None))]
 
 
 def check_events(before, after):
@@ -277,11 +291,14 @@ def materialize(source, output, overrides):
             d = float(native.block_durations[i])
             require(math.isfinite(d) and d >= 0, 'Invalid resolved duration')
             events = [getattr(block, k) for k in PHYSICAL_SLOTS if getattr(block, k) is not None]
-            require(not getattr(block, 'trigger', None), 'Trigger not supported')
-            if block.label:
-                events.extend(block.label.values())
+            labels = _event_list(getattr(block, 'label', None))
+            triggers = _event_list(getattr(block, 'trig', None))
+            require(not triggers and not getattr(block, 'trigger', None), 'Trigger not supported')
+            events.extend(labels)
             if block.soft_delay is not None:
-                require(not events and d > 0, 'Only positive-duration empty Soft Delay blocks supported')
+                require(not any(getattr(block, k) is not None for k in PHYSICAL_SLOTS)
+                        and not triggers and d > 0,
+                        'Only positive-duration pure Delay Soft Delay blocks supported')
                 soft_count += 1
             else:
                 require(abs(d-original.block_durations[i]) <= 1e-12, 'Non-delay duration changed')
