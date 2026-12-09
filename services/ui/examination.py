@@ -785,6 +785,7 @@ class ExaminationWindow(QMainWindow):
     def clear_examination_ui(self):
         if ui_runtime.editor_active:
             self.stop_scan_edit(False)
+        self._clear_native_draft_preview()
 
     def close_examination_clicked(self):
         ui_runtime.close_patient()
@@ -800,7 +801,8 @@ class ExaminationWindow(QMainWindow):
         # the exam's task and modifies scan_queue_list.
         with tempfile.TemporaryDirectory(prefix="mri4all-scan-draft-") as tmp:
             destination = Path(tmp) / "snapshot" if ui_runtime.exam_information.id else None
-            browser = protocolbrowser.ProtocolBrowser(self, snapshot_destination=destination)
+            browser = protocolbrowser.ProtocolBrowser(
+                self, snapshot_destination=destination, allow_native_drafts=True)
             try:
                 if browser.exec_() != QDialog.Accepted or browser.prepared_snapshot is None:
                     return
@@ -808,7 +810,12 @@ class ExaminationWindow(QMainWindow):
                     raise RuntimeError("Unable to create scan draft. See console log.")
                 self.sync_queue_widget(False)
                 self.scroll_queue_end()
-                self.set_status_message("Validated Pulseq draft added; double-click to run Koma simulation")
+                from sequence_backend.native_bundle import KIND as NATIVE_BUNDLE_KIND
+                if (getattr(browser, "prepared_bundle", None) or {}).get("bundle_kind") == NATIVE_BUNDLE_KIND:
+                    self.queueWidget.setCurrentRow(len(ui_runtime.scan_queue_list) - 1)
+                    self.set_status_message("Native draft added; execution scheduling not enabled")
+                else:
+                    self.set_status_message("Validated Pulseq draft added; double-click to run Koma simulation")
             except Exception as exc:
                 QMessageBox.warning(self, "Insert to queue failed", str(exc))
             finally:
@@ -820,6 +827,10 @@ class ExaminationWindow(QMainWindow):
         """
         # TODO: Should be replaced with protocol manager in the future
         self.add_sequence_menu.clear()
+        library_action = QAction("Pulseq / Native library...", self)
+        library_action.triggered.connect(self.open_protocol_browser)
+        self.add_sequence_menu.addAction(library_action)
+        self.add_sequence_menu.addSeparator()
 
         sequence_list = sorted(
             SequenceBase.installed_sequences(),
@@ -1136,6 +1147,9 @@ class ExaminationWindow(QMainWindow):
             try:
                 scan_path = ui_runtime.get_scan_location(index)
                 scan_task = task.read_task(scan_path)
+                if getattr(scan_task, "native_bundle", None) is not None:
+                    self._show_native_draft(index, scan_task)
+                    return
                 snapshot = task.read_imported_snapshot(scan_path, scan_task)
                 report = snapshot["validation"]
                 timing = report["physical_timing_s"]
@@ -1695,6 +1709,16 @@ class ExaminationWindow(QMainWindow):
 
         scan_path = ui_runtime.get_scan_location(index)
 
+        if scan_entry.sequence == mri4all_defs.IMPORTED_PULSEQ:
+            scan = task.read_task(scan_path)
+            if getattr(scan, "native_bundle", None) is not None:
+                if scan_entry.state in ("scheduled_acq", "acq"):
+                    if task.set_task_state(scan_path, mri4all_files.STOP, True):
+                        self.set_status_message("Native CPU simulation cancellation requested")
+                    else:
+                        self.set_status_message("Could not request cancellation; refresh and retry")
+                self.sync_queue_widget(False)
+                return
         if scan_entry.state == "scheduled_acq":
             # Revert the case to the "created" state
             task.set_task_state(scan_path, mri4all_files.PREPARED, False)
@@ -1737,6 +1761,13 @@ class ExaminationWindow(QMainWindow):
                 self.update_entry_in_queue_widget(i, entry)
 
         self.updating_queue_widget = False
+        # Native selection follows queue state/location changes without resetting
+        # unapplied inputs on an unchanged draft. Avoid replacing a modal editor.
+        container = self.scanParametersWidget.widget(0)
+        if (not ui_runtime.editor_active and container is not None
+                and container.property("nativeDraftPreview")
+                and QApplication.activeModalWidget() is None):
+            self.queue_selection_changed()
 
     def delete_sequence_clicked(self):
         index = self.queueWidget.currentRow()
@@ -2917,10 +2948,70 @@ class ExaminationWindow(QMainWindow):
             else:
                 self._refresh_planning3d_localizer_images()
 
+    def _clear_native_draft_preview(self):
+        container = self.scanParametersWidget.widget(0)
+        if container is not None and container.property("nativeDraftPreview"):
+            self.clear_seq_tab_and_return_empty()
+            self.scanParametersWidget.setCurrentIndex(0)
+            self.scanParametersWidget.setEnabled(False)
+            self.sequenceResolutionLabel.setVisible(False)
+
+    def _refresh_native_queue(self):
+        # sync_queue_widget already refreshes a Native selection. Do not start
+        # a second read of a task that may be moving to ACQ or COMPLETE.
+        self.sync_queue_widget(False)
+
+    def _show_native_draft(self, index, scan_task):
+        """Edit the selected Native draft in the existing right-hand SEQUENCE tab."""
+        from services.ui.native_draft_panel import NativeDraftPanel
+        from sequence_backend.library import SequenceLibrary
+
+        location = ui_runtime.get_scan_location(index)
+        path = Path(location).absolute() if location else None
+        previous = self.scanParametersWidget.widget(0)
+        if path is not None and previous is not None and previous.property("nativeDraftPreview"):
+            panel = previous.findChild(NativeDraftPanel)
+            if panel is not None and panel.matches_scan(path, scan_task):
+                # Queue refresh or double-click must not wipe unapplied inputs.
+                self.scanParametersWidget.setCurrentIndex(0)
+                return
+        container = self.clear_seq_tab_and_return_empty()
+        container.setProperty("nativeDraftPreview", True)
+        layout = QVBoxLayout(container)
+        try:
+            if scan_task is None or path is None or not path.is_dir():
+                raise ValueError("Task location or scan.json temporarily unavailable")
+            library = SequenceLibrary(mri4all_paths.DATA_SEQUENCE_LIBRARY)
+            # Keep construction detached. On failure, findChild must not see a
+            # partially initialized panel on a subsequent queue refresh.
+            panel = NativeDraftPanel(library, path, exam_id=ui_runtime.exam_information.id)
+            if panel.scan_id != scan_task.id:
+                panel.deleteLater()
+                raise ValueError("Selected scan changed during editor creation")
+            panel.queued.connect(lambda: QTimer.singleShot(0, self._refresh_native_queue))
+            layout.addWidget(panel)
+        except Exception as exc:
+            if scan_task is None or path is None or not path.is_dir():
+                text = "Task location or scan.json unavailable. Retrying on queue refresh."
+            else:
+                # Preserve actual integrity errors. Never bypass bundle checks.
+                text = "Unable to open Native parameter editor: " + str(exc)
+            message = QLabel(text, container)
+            message.setTextFormat(Qt.PlainText)
+            message.setWordWrap(True)
+            layout.addWidget(message)
+        for i in range(self.scanParametersWidget.count()):
+            self.scanParametersWidget.widget(i).setEnabled(i == 0)
+        self.scanParametersWidget.setCurrentIndex(0)
+        self.scanParametersWidget.setEnabled(True)
+        self.sequenceResolutionLabel.setVisible(False)
+
     def queue_selection_changed(self):
         index = self.queueWidget.currentRow()
 
         if index < 0:
+            if not ui_runtime.editor_active:
+                self._clear_native_draft_preview()
             self.deleteScanButton.setEnabled(False)
             self.stopScanButton.setEnabled(False)
             self.editScanButton.setEnabled(False)
@@ -2931,6 +3022,28 @@ class ExaminationWindow(QMainWindow):
 
         ui_runtime.update_scan_queue_list()
         scan_entry = ui_runtime.get_scan_queue_entry(index)
+        if scan_entry is None:
+            return
+
+        native_draft = False
+        if not ui_runtime.editor_active:
+            if scan_entry.sequence == mri4all_defs.IMPORTED_PULSEQ:
+                location = ui_runtime.get_scan_location(index)
+                scan_task = task.read_task(location) if location else None
+                if scan_task is None or scan_task.id != scan_entry.id:
+                    # Folder rename can occur between the state probe and read.
+                    # Keep the refresh marker, but never leave a stale editor
+                    # or enabled actions attached to a different task.
+                    self._show_native_draft(index, None)
+                    self.deleteScanButton.setEnabled(False)
+                    self.stopScanButton.setEnabled(False)
+                    self.editScanButton.setEnabled(False)
+                    return
+                if getattr(scan_task, "native_bundle", None) is not None:
+                    native_draft = True
+                    self._show_native_draft(index, scan_task)
+            if not native_draft:
+                self._clear_native_draft_preview()
 
         if (
             scan_entry.state == mri4all_states.CREATED
@@ -2957,6 +3070,8 @@ class ExaminationWindow(QMainWindow):
         else:
             self.stopScanButton.setEnabled(True)
 
+        if native_draft:
+            self.stopScanButton.setEnabled(scan_entry.state in (mri4all_states.SCHEDULED_ACQ, mri4all_states.ACQ))
         self.editScanButton.setEnabled(True)
 
     def ui_denoising_strength(self):

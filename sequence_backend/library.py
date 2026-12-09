@@ -171,8 +171,9 @@ def _check_native_entry(record, entry, template_id):
              and record['sequence_name'] in native.list_sequences(),
              'Invalid PyPulseqPP native template manifest')
     schema = native.describe(record['sequence_name'])
-    _require(record['parameters'] == schema['parameters'],
-             'Native parameter schema differs from the installed provider')
+    _require(record['parameters'] == schema['parameters']
+             and record['default_parameter_values'] == typed.select_values(schema['parameters'], {}),
+             'Native parameter schema/defaults differ from the installed provider')
     files = record['files']
     _require(isinstance(files, list) and files
              and files[0]['name'] == 'sequence.seq'
@@ -374,10 +375,10 @@ class SequenceLibrary:
         Used by the editor and future scan preparation. Every invocation validates
         the actual requested values against the original template; a stored
         protocol or earlier preview is never a substitute for these checks.
+        Native entries return an ordered offline file manifest, not the legacy
+        single-file task snapshot contract.
         """
         template = self.get(template_id)
-        _require(template.get('entry_kind') != NATIVE_ENTRY_KIND,
-                 'Native sequence snapshots are not enabled in this phase; use offline protocol validation')
         values = _parameter_values(template, overrides)
         is_fid = fid.is_fid(template)
         output = Path(output).absolute()
@@ -385,6 +386,26 @@ class SequenceLibrary:
                  'Choose a new execution directory under an existing directory')
         with tempfile.TemporaryDirectory(prefix='.execution-stage-', dir=output.parent) as tmp:
             candidate = Path(tmp) / 'candidate'
+            if template.get('entry_kind') == NATIVE_ENTRY_KIND:
+                from . import pypulseqpp_adapter as native
+                report = native.prepare_execution(template['sequence_name'], values, candidate)
+                _require(report['parameter_values'] == values
+                         and report['queue_admission'] == 'not_enabled',
+                         'Native compiler resolved request differently or enabled queue admission')
+                # This ID identifies the immutable registered default generation,
+                # not the derived Soft Delay template or a task snapshot.
+                _require(self.get(template_id) == template, 'Native catalogue entry changed during preparation')
+                report['template_id'] = template_id
+                report['source_files'] = [
+                    {key: item[key] for key in ('name', 'sha256', 'size_bytes')}
+                    for item in template['files']
+                ]
+                (candidate / 'validation.json').write_text(
+                    json.dumps(report, indent=2, allow_nan=False, ensure_ascii=False) + '\n',
+                    encoding='utf-8')
+                _require(not output.exists() and not output.is_symlink(), 'Output already exists')
+                candidate.rename(output)
+                return report
             compiler = fid.materialize if is_fid else materialize
             result = compiler(self.template_path(template_id), candidate, values)
             key = 'requested_values' if is_fid else 'requested_s'
@@ -425,17 +446,6 @@ class SequenceLibrary:
 
     def preview(self, template_id, overrides):
         """Validate a parameter selection without retaining another waveform file."""
-        template = self.get(template_id)
-        if template.get('entry_kind') == NATIVE_ENTRY_KIND:
-            from . import pypulseqpp_adapter as native
-            values = _parameter_values(template, overrides)
-            with tempfile.TemporaryDirectory(prefix='mri4all-native-preview-') as tmp:
-                report = native.generate(template['sequence_name'], values,
-                                         Path(tmp) / 'execution.seq')
-            _require(report['parameter_values'] == values,
-                     'Native generator resolved parameters differently')
-            report['template_id'] = template_id
-            return report
         with tempfile.TemporaryDirectory(prefix='mri4all-protocol-preview-') as tmp:
             return self.prepare_execution(template_id, overrides, Path(tmp) / 'execution')
 
@@ -468,7 +478,12 @@ class SequenceLibrary:
                          and _parameter_values(template, record['parameter_values']) == record['parameter_values']
                          and validation['entry_kind'] == NATIVE_ENTRY_KIND
                          and validation['template_id'] == template_id
+                         and validation['provider'] == template['provider']
+                         and validation['provider_version'] == template['provider_version']
+                         and validation['sequence_name'] == template['sequence_name']
+                         and validation['status'] == 'offline_candidate_only'
                          and validation['parameter_values'] == record['parameter_values']
+                         and validation.get('queue_admission', 'not_enabled') == 'not_enabled'
                          and validation['verification']['hardware'] == 'not_checked',
                          'Invalid saved Native protocol')
                 json.dumps(record, allow_nan=False)
@@ -578,6 +593,7 @@ def main(argv=None):
     parser.add_argument('--library', type=Path, required=True)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('import').add_argument('source', type=Path)
+    sub.add_parser('import-native').add_argument('sequence')
     sub.add_parser('list')
     sub.add_parser('show').add_argument('id')
     sub.add_parser('remove').add_argument('id')
@@ -585,7 +601,7 @@ def main(argv=None):
     for command in ('preview', 'prepare-execution', 'save-protocol'):
         action = sub.add_parser(command)
         action.add_argument('id')
-        action.add_argument('--set', action='append', default=[], metavar='ID=VALUE', help='Canonical units from template schema (TE/TR in seconds)')
+        action.add_argument('--set', action='append', default=[], metavar='ID=VALUE', help='Canonical units; Native values accept JSON (including null and booleans)')
         if command == 'prepare-execution':
             action.add_argument('--output-dir', type=Path, required=True)
         elif command == 'save-protocol':
@@ -599,6 +615,8 @@ def main(argv=None):
     try:
         if args.command == 'import':
             result = library.import_template(args.source)
+        elif args.command == 'import-native':
+            result = library.import_native(args.sequence)
         elif args.command == 'list':
             result = library.list()
         elif args.command == 'show':
@@ -611,13 +629,20 @@ def main(argv=None):
         elif args.command == 'remove-protocol':
             library.remove_protocol(args.id, args.protocol_id)
             result = {'removed': args.protocol_id}
-        elif args.command == 'preview':
-            result = library.preview(args.id, parse_overrides(args.set))
-        elif args.command == 'prepare-execution':
-            result = library.prepare_execution(args.id, parse_overrides(args.set), args.output_dir)
         else:
-            result = library.save_protocol(args.id, args.name, parse_overrides(args.set),
-                                           protocol_id=args.protocol_id)
+            template = library.get(args.id)
+            if template.get('entry_kind') == NATIVE_ENTRY_KIND:
+                from . import pypulseqpp_adapter as native
+                values = native.parse_overrides(args.set)
+            else:
+                values = parse_overrides(args.set)
+            if args.command == 'preview':
+                result = library.preview(args.id, values)
+            elif args.command == 'prepare-execution':
+                result = library.prepare_execution(args.id, values, args.output_dir)
+            else:
+                result = library.save_protocol(args.id, args.name, values,
+                                               protocol_id=args.protocol_id)
         print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     except (ValueError, AssertionError, RuntimeError, OSError) as exc:
         print(f'REJECTED: {type(exc).__name__}: {exc}', file=sys.stderr)

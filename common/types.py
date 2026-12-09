@@ -1,7 +1,7 @@
 from typing import List, Union, Optional
 from typing_extensions import Literal
 from pydantic import BaseModel
-from common.koma_preview import PreviewOptions
+from common.koma_preview import PreviewOptions, KomaPreviewOptions
 import matplotlib.pyplot as plt
 import pydicom.uid
 
@@ -144,10 +144,23 @@ class PulseqTaskInfo(BaseModel):
     koma_preview: Optional[PreviewOptions] = None
 
 
+class NativeBundleTaskInfo(BaseModel):
+    """Identity and explicit CPU-only Native simulation state."""
+
+    template_id: str
+    protocol_id: str
+    bundle_id: str
+    sequence_name: str
+    provider_version: str
+    status: Literal["offline_draft", "koma_queued", "koma_running", "acquired_raw_only", "koma_failed"] = "offline_draft"
+    koma_preview: Optional[KomaPreviewOptions] = None
+
+
 class ScanTask(BaseModel):
     id: str = ""
     sequence: str = ""
     pulseq: Optional[PulseqTaskInfo] = None
+    native_bundle: Optional[NativeBundleTaskInfo] = None
     protocol_name: str = ""
     scan_number: int = 0
     system: SystemInformation = SystemInformation()

@@ -12,13 +12,14 @@ import hashlib
 import importlib.metadata as md
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import sys
 import tempfile
 
 from . import parameter_schema as typed
-from .registry import ImportRejected, inspect_file
+from .registry import ImportRejected, inspect_file, preflight, read_bytes
 
 PROVIDER_VERSION = "0.0.58"
 ADAPTER_MARKER = "PHASE_4_5E3A2A_NATIVE_ADAPTER"
@@ -105,6 +106,27 @@ def _sequence_list(result, ppp):
     return sequences
 
 
+def _file_record(path, inspection):
+    data = read_bytes(path)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != inspection["sha256"]:
+        raise ImportRejected("Native file changed after inspection: " + path.name)
+    return {
+        "name": path.name,
+        "sha256": digest,
+        "size_bytes": len(data),
+        "duration_s": inspection["duration_s"],
+        "blocks": inspection["blocks"],
+        "rf_events": inspection["rf_events"],
+        "adc_readouts": inspection["adc_readouts"],
+        "pulseq_format": inspection["pulseq_format"],
+        "definitions": inspection["definitions_as_parsed"],
+        "observed_label_names": inspection["observed_label_names"],
+        "reconstruction_status": inspection["reconstruction_metadata"]["status"],
+        "reconstruction_errors": inspection["reconstruction_metadata"]["errors"],
+    }
+
+
 def generate(name, overrides, output_path):
     """Generate and verify one native sequence or a PyPulseqPP sequence chain.
 
@@ -130,7 +152,6 @@ def generate(name, overrides, output_path):
         if len(written) != len(chain):
             raise ImportRejected("PyPulseqPP writer returned an unexpected chain length")
         staged_files = []
-        inspections = []
         for item in written:
             path = Path(item).resolve()
             if path.parent != stage.resolve() or path.suffix.lower() != ".seq" or not path.is_file():
@@ -138,22 +159,7 @@ def generate(name, overrides, output_path):
             report = inspect_file(path, allow_pypulseqpp_151=True)
             if not report["format_timing_ok"] or report["timing_error_count"]:
                 raise ImportRejected(f"Generated sequence failed Pulseq timing validation: {path.name}")
-            data = path.read_bytes()
-            staged_files.append({
-                "name": path.name,
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "size_bytes": len(data),
-                "duration_s": report["duration_s"],
-                "blocks": report["blocks"],
-                "rf_events": report["rf_events"],
-                "adc_readouts": report["adc_readouts"],
-                "pulseq_format": report["pulseq_format"],
-                "definitions": report["definitions_as_parsed"],
-                "observed_label_names": report["observed_label_names"],
-                "reconstruction_status": report["reconstruction_metadata"]["status"],
-                "reconstruction_errors": report["reconstruction_metadata"]["errors"],
-            })
-            inspections.append(report)
+            staged_files.append(_file_record(path, report))
         destinations = [output_path.parent / item["name"] for item in staged_files]
         if len({p.name for p in destinations}) != len(destinations):
             raise ImportRejected("PyPulseqPP writer emitted duplicate file names")
@@ -191,11 +197,242 @@ def generate(name, overrides, output_path):
     }
 
 
+def _soft_delay_values(name, overrides):
+    rows = describe(name)["parameters"]
+    return typed.select_values(rows, {}), typed.select_values(rows, overrides)
+
+
+def get_capabilities(name, overrides=None):
+    """Describe request-specific parameter controls without generating a sequence.
+
+    Eligibility does not grant physical, reconstruction or scanner admission.
+    Other native sequences retain their existing generator-controlled path.
+    """
+    from . import native_soft_delay as engine
+
+    defaults, values = _soft_delay_values(name, {} if overrides is None else overrides)
+    modes = {key: "generator" for key in values}
+    try:
+        profile = engine.resolve_profile(name, defaults, values, PROVIDER_VERSION)
+    except ImportRejected as exc:
+        capability = {"status": "not_enabled", "reason": str(exc)}
+    else:
+        modes[engine.PARAMETER_NAME] = "soft_delay"
+        capability = {
+            "status": "eligible_for_verification",
+            "profile_id": engine.PROFILE_ID,
+            "parameter": engine.PARAMETER_NAME,
+            "hint": engine.SOFT_DELAY_HINT,
+            "probe_interval_s": [profile["probe_values_s"][0], profile["probe_values_s"][-1]],
+            "block_duration_raster_s": profile["chain_members"][0]["block_duration_raster_s"],
+            "previously_verified_target_s": 0.251,
+            "requires_generator_reference": True,
+        }
+    return {
+        "schema_version": 1,
+        "provider": "pypulseqpp",
+        "provider_version": PROVIDER_VERSION,
+        "sequence_name": name,
+        "parameter_values": values,
+        "parameter_modes": modes,
+        "soft_delay": capability,
+        "hardware": "not_checked",
+    }
+
+
+def prepare_soft_delay(name, overrides, output_dir):
+    """Publish a verified editable template and fixed execution, offline only.
+
+    This is deliberately separate from generate(), which still supports the
+    full native catalogue. An unsupported explicit Soft Delay request is
+    rejected, not silently switched to generator-only execution.
+    """
+    from . import native_soft_delay as engine
+
+    defaults, values = _soft_delay_values(name, overrides)
+    profile = engine.resolve_profile(name, defaults, values, PROVIDER_VERSION)
+    output = Path(output_dir).expanduser().absolute()
+    engine.require(output.parent.is_dir() and not output.exists() and not output.is_symlink(),
+                   "Choose a new output directory under an existing directory")
+    with tempfile.TemporaryDirectory(prefix=".native-soft-delay-", dir=output.parent) as tmp:
+        stage = Path(tmp) / "candidate"
+        stage.mkdir()
+        report = engine.compile_gre2d(defaults, profile, stage)
+        # The public profile accepts only raster-aligned targets. Do not rely
+        # on the broader diagnostic POC's one-raster timing tolerance.
+        engine.require(math.isclose(report["execution_measured_timing_s"]["TR"],
+                                    profile["target_tr_s"], rel_tol=0.0, abs_tol=1e-9),
+                       "Measured execution TR differs from the requested raster-aligned TR")
+        report.update({
+            "entry_kind": "pypulseqpp_native",
+            "profile_id": engine.PROFILE_ID,
+            "parameter_values": values,
+            "template_parameter_values": defaults,
+            "default_parameter_sha256": engine.parameter_fingerprint(defaults),
+            "parameter_modes": {key: "soft_delay" if key == engine.PARAMETER_NAME else "generator"
+                                for key in values},
+            "verification": {
+                "pulseq_format_timing": "passed",
+                "sequence_serialization": "passed",
+                "soft_delay_equivalence": "passed",
+                "reconstruction": "not_admitted_by_this_adapter",
+                "simulation": "not_checked",
+                "hardware": "not_checked",
+            },
+        })
+        (stage / "validation.json").write_text(
+            json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        engine.require(not output.exists() and not output.is_symlink(), "Output already exists")
+        stage.rename(output)
+    return report
+
+
+def _check_fixed_files(directory, files):
+    """Verify ordered fixed-file records and NextSequence links, not playback."""
+    if not isinstance(files, list) or not files:
+        raise ImportRejected("Native execution has no files")
+    names = [item["name"] for item in files]
+    if (any(not isinstance(name, str) or Path(name).name != name
+            or not name.endswith(".seq") for name in names)
+            or len(set(names)) != len(names)):
+        raise ImportRejected("Invalid Native execution file name")
+    for index, item in enumerate(files):
+        path = directory / item["name"]
+        if not path.is_file() or path.is_symlink():
+            raise ImportRejected("Missing or invalid Native execution file: " + path.name)
+        data = read_bytes(path)
+        if (hashlib.sha256(data).hexdigest() != item["sha256"]
+                or len(data) != item["size_bytes"]):
+            raise ImportRejected("Native execution file hash/size mismatch: " + path.name)
+        preflight(data, allow_pypulseqpp_151=True)
+        # The native preflight opt-in also accepts DELAYS. An execution file
+        # must not have even an unreferenced DELAYS declaration.
+        for raw in data.decode("utf-8").splitlines():
+            parts = raw.split("#", 1)[0].split()
+            if parts[:2] == ["extension", "DELAYS"]:
+                raise ImportRejected("Unresolved DELAYS in Native execution: " + path.name)
+        next_name = item["definitions"].get("NextSequence")
+        expected = names[index + 1] if index + 1 < len(names) else None
+        if (next_name != expected and not (expected is None and next_name == "")):
+            raise ImportRejected("Native NextSequence order mismatch: " + path.name)
+        if not math.isfinite(item["duration_s"]) or item["duration_s"] <= 0:
+            raise ImportRejected("Invalid Native execution file duration: " + path.name)
+
+
+def prepare_execution(name, overrides, output_dir):
+    """Choose a native compiler and publish an offline directory atomically.
+
+    This is request-specific automatic dispatch, unlike the explicit strict
+    prepare_soft_delay() entry point. Ineligible requests use the official
+    generator. Once selected, a Soft Delay compilation failure is fatal.
+    The ordered files are fixed candidates, not an acquisition snapshot.
+    """
+    output = Path(output_dir).expanduser().absolute()
+    if not output.parent.is_dir() or output.exists() or output.is_symlink():
+        raise ImportRejected("Choose a new output directory under an existing directory")
+    capability = get_capabilities(name, overrides)
+    values = capability["parameter_values"]
+    with tempfile.TemporaryDirectory(prefix=".native-execution-", dir=output.parent) as tmp:
+        stage = Path(tmp) / "candidate"
+        state = capability["soft_delay"]["status"]
+        if state == "eligible_for_verification":
+            mode = "soft_delay"
+            report = prepare_soft_delay(name, values, stage)
+            filename = report["execution_file"]["name"]
+            if not isinstance(filename, str) or Path(filename).name != filename:
+                raise ImportRejected("Invalid Native Soft Delay execution file name")
+            path = stage / filename
+            if not path.is_file() or path.is_symlink():
+                raise ImportRejected("Missing or invalid Native Soft Delay execution file")
+            inspection = inspect_file(path, allow_pypulseqpp_151=True)
+            if not inspection["format_timing_ok"] or inspection["timing_error_count"]:
+                raise ImportRejected("Materialized Native execution failed format/timing validation")
+            file_record = _file_record(path, inspection)
+            if any(file_record[key] != report["execution_file"][key]
+                   for key in ("name", "sha256", "size_bytes", "pulseq_format", "blocks")):
+                raise ImportRejected("Materialized Native execution differs from compiler report")
+            if (report["verification"]["soft_delay_equivalence"] != "passed"
+                    or report["profile_id"] != capability["soft_delay"]["profile_id"]):
+                raise ImportRejected("Native Soft Delay equivalence not verified")
+            report["files"] = [file_record]
+            report["sequence_return_kind"] = "single"
+        elif state == "not_enabled":
+            mode = "generator"
+            stage.mkdir()
+            report = generate(name, values, stage / "execution.seq")
+            report["verification"]["soft_delay_equivalence"] = "not_applicable"
+        else:
+            raise ImportRejected("Unknown Native Soft Delay capability state")
+        if (report["entry_kind"] != "pypulseqpp_native"
+                or report["provider"] != "pypulseqpp"
+                or report["provider_version"] != PROVIDER_VERSION
+                or report["sequence_name"] != name or report["parameter_values"] != values
+                or report["status"] != "offline_candidate_only"
+                or report["verification"]["pulseq_format_timing"] != "passed"
+                or report["verification"]["sequence_serialization"] != "passed"
+                or report["verification"]["reconstruction"] != "not_admitted_by_this_adapter"
+                or report["verification"]["simulation"] != "not_checked"
+                or report["verification"]["hardware"] != "not_checked"):
+            raise ImportRejected("Native compiler report differs from the offline request")
+        files = report["files"]
+        _check_fixed_files(stage, files)
+        if report["sequence_return_kind"] != ("chain" if len(files) > 1 else "single"):
+            raise ImportRejected("Native execution chain length mismatch")
+        expected_names = {item["name"] for item in files}
+        if mode == "soft_delay":
+            template = report["template_file"]
+            template_path = stage / template["name"]
+            if (Path(template["name"]).name != template["name"]
+                    or template["name"] in expected_names or template_path.is_symlink()):
+                raise ImportRejected("Invalid Native Soft Delay template file")
+            data = read_bytes(template_path)
+            if (hashlib.sha256(data).hexdigest() != template["sha256"]
+                    or len(data) != template["size_bytes"]):
+                raise ImportRejected("Native Soft Delay template hash/size mismatch")
+            expected_names.add(template["name"])
+            expected_names.add("validation.json")
+        if {path.name for path in stage.iterdir()} != expected_names:
+            raise ImportRejected("Unexpected file in Native execution directory")
+        report.update({
+            "compilation_mode": mode,
+            "parameter_modes": capability["parameter_modes"],
+            "soft_delay_capability": capability["soft_delay"],
+            # Use serialized per-file durations, not an estimated scan time.
+            "duration_s": math.fsum(item["duration_s"] for item in files),
+            "queue_admission": "not_enabled",
+        })
+        report["verification"]["fixed_execution_no_delays"] = "passed"
+        report["verification"]["next_sequence_links"] = "passed"
+        (stage / "validation.json").write_text(
+            json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        if output.exists() or output.is_symlink():
+            raise ImportRejected("Output already exists")
+        stage.rename(output)
+    return report
+
+
 def _parse_value(raw):
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
         return raw
+
+
+def parse_overrides(items):
+    """Parse Native typed CLI values, including Auto/null and booleans."""
+    overrides = {}
+    for item in items:
+        if "=" not in item:
+            raise ImportRejected("--set must use NAME=JSON_VALUE")
+        key, raw = item.split("=", 1)
+        if not key or key in overrides:
+            raise ImportRejected("Invalid or duplicate --set parameter: " + key)
+        overrides[key] = _parse_value(raw)
+    return overrides
 
 
 def main(argv=None):
@@ -208,6 +445,13 @@ def main(argv=None):
     generate_parser.add_argument("sequence")
     generate_parser.add_argument("--output", type=Path, required=True)
     generate_parser.add_argument("--set", action="append", default=[], metavar="NAME=JSON_VALUE")
+    capabilities_parser = sub.add_parser("capabilities")
+    capabilities_parser.add_argument("sequence")
+    capabilities_parser.add_argument("--set", action="append", default=[], metavar="NAME=JSON_VALUE")
+    soft_delay_parser = sub.add_parser("prepare-soft-delay")
+    soft_delay_parser.add_argument("sequence")
+    soft_delay_parser.add_argument("--output-dir", type=Path, required=True)
+    soft_delay_parser.add_argument("--set", action="append", default=[], metavar="NAME=JSON_VALUE")
     args = parser.parse_args(argv)
     try:
         if args.command == "list":
@@ -216,15 +460,13 @@ def main(argv=None):
         elif args.command == "describe":
             result = describe(args.sequence)
         else:
-            overrides = {}
-            for item in args.set:
-                if "=" not in item:
-                    raise ImportRejected("--set must use NAME=JSON_VALUE")
-                key, raw = item.split("=", 1)
-                if not key or key in overrides:
-                    raise ImportRejected("Invalid or duplicate --set parameter: " + key)
-                overrides[key] = _parse_value(raw)
-            result = generate(args.sequence, overrides, args.output)
+            overrides = parse_overrides(args.set)
+            if args.command == "capabilities":
+                result = get_capabilities(args.sequence, overrides)
+            elif args.command == "prepare-soft-delay":
+                result = prepare_soft_delay(args.sequence, overrides, args.output_dir)
+            else:
+                result = generate(args.sequence, overrides, args.output)
         print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     except (ImportRejected, ValueError, TypeError, RuntimeError, OSError) as exc:
         print(f"REJECTED: {type(exc).__name__}: {exc}", file=sys.stderr)

@@ -7,23 +7,13 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QDialog, QFileDialog, QMessageBox, QTreeWidgetItem, QInputDialog
 
 from common.constants import mri4all_paths
-from sequence_backend.library import SequenceLibrary
-from sequence_backend.snapshot import prepare_snapshot
+from sequence_backend.library import SequenceLibrary, NATIVE_ENTRY_KIND
+from sequence_backend.snapshot import prepare_snapshot, prepare_bundle, prepare_draft
 from sequence_backend import fid_profile as fid
-from sequence_backend.library import NATIVE_ENTRY_KIND
+from sequence_backend import pypulseqpp_adapter as native
+from .native_protocol_view import native_summary, native_report_lines
 from .protocol_editor import ProtocolEditor
 from .sequence_worker import LibraryWorker
-
-
-def _definition_scalar(value):
-    if isinstance(value, (list, tuple)):
-        if len(value) != 1:
-            return None
-        value = value[0]
-    try:
-        return float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
 
 
 def _columns(record, preset=None):
@@ -32,12 +22,10 @@ def _columns(record, preset=None):
         return [name, 'Non-imaging', 'N/A', 'N/A']
     if record.get('entry_kind') == NATIVE_ENTRY_KIND:
         generation = preset['validation'] if preset is not None else record['default_generation']
-        definitions = generation['files'][0].get('definitions', {})
-        matrix = definitions.get('Matrix')
-        matrix_text = (' x '.join(str(int(v)) for v in matrix)
-                       if isinstance(matrix, (list, tuple)) and len(matrix) == 3 else 'N/A')
-        te, tr = _definition_scalar(definitions.get('TE')), _definition_scalar(definitions.get('TR'))
-        return [name, matrix_text,
+        summary = native_summary(generation)
+        # The table displays declared timing, including for generator reports.
+        te, tr = summary['declared_te'], summary['declared_tr']
+        return [name, summary['matrix'],
                 f'{te * 1000:.3f}' if te is not None else 'N/A',
                 f'{tr * 1000:.3f}' if tr is not None else 'N/A']
     matrix = ' x '.join(map(str, record['metadata']['recon_matrix']))
@@ -51,13 +39,17 @@ def show_protocol_browser():
 
 
 class ProtocolBrowser(QDialog):
-    def __init__(self, parent=None, *, library=None, snapshot_destination=None):
+    def __init__(self, parent=None, *, library=None, snapshot_destination=None,
+                 allow_native_drafts=False):
         super().__init__(parent)
         uic.loadUi(str(Path(__file__).with_name('forms') / 'protocolbrowser.ui'), self)
         self.library = library if library is not None else SequenceLibrary(mri4all_paths.DATA_SEQUENCE_LIBRARY)
         self._worker = None
         self.snapshot_destination = snapshot_destination
+        # Only the examination controller opts into Native draft creation.
+        self.allow_native_drafts = bool(allow_native_drafts and snapshot_destination is not None)
         self.prepared_snapshot = None
+        self.prepared_bundle = None
         self._records = {}
         self._protocols = {}
         self.importButton.clicked.connect(self.import_clicked)
@@ -66,6 +58,7 @@ class ProtocolBrowser(QDialog):
         self.deleteButton.clicked.connect(self.delete_clicked)
         self.editButton.clicked.connect(self.edit_clicked)
         self.insertButton.clicked.connect(self.insert_clicked)
+        self.exportBundleButton.clicked.connect(self.export_bundle_clicked)
         self._insert_text = self.insertButton.text()
         self.insertButton.setVisible(snapshot_destination is not None)
         self.closeButton.clicked.connect(self.reject)
@@ -135,12 +128,35 @@ class ProtocolBrowser(QDialog):
         self.deleteButton.setEnabled(enabled)
         self.editButton.setEnabled(enabled)
         is_fid = record is not None and fid.is_fid(record)
-        self.insertButton.setText('Export offline snapshot...' if is_fid else self._insert_text)
+        is_native = record is not None and record.get('entry_kind') == NATIVE_ENTRY_KIND
+        native_allowed = is_native and self.allow_native_drafts
+        self.insertButton.setText('Add Native draft' if native_allowed else
+                                  'Native queue unavailable' if is_native else
+                                  'Export offline snapshot...' if is_fid else self._insert_text)
         self.insertButton.setVisible(is_fid or self.snapshot_destination is not None)
-        self.insertButton.setEnabled(enabled and preset is not None
-                                     and (is_fid or self.snapshot_destination is not None))
+        can_insert = ((is_fid and preset is not None) or
+                      (self.snapshot_destination is not None and not is_fid
+                       and (not is_native or native_allowed)))
+        self.insertButton.setEnabled(enabled and can_insert)
+        self.exportBundleButton.setVisible(is_native)
+        self.exportBundleButton.setEnabled(enabled and is_native and preset is not None)
         if record is None:
             self.details.clear()
+            return
+        if is_native:
+            report = preset['validation'] if preset is not None else record['default_generation']
+            lines = [record['name'], f"Source: {record['source_name']}",
+                     f"PyPulseqPP: {record['provider_version']}",
+                     f"Library entry ID: {record['id']}", '']
+            if preset is not None:
+                lines += ['Saved protocol: ' + preset['name'], '']
+            else:
+                lines += ['Default generator report; edit and validate to select a compiler.', '']
+            lines += native_report_lines(report)
+            if self.allow_native_drafts:
+                lines += ['', 'Add Native draft creates an offline exam task. '
+                          'Select the template to use defaults; a saved preset is optional.']
+            self.details.setPlainText('\n'.join(lines))
             return
         if is_fid:
             report = preset['validation'] if preset is not None else None
@@ -212,20 +228,44 @@ class ProtocolBrowser(QDialog):
         if source:
             self.start_import(source)
 
-    def start_import(self, source):
+    def add_native_clicked(self):
         if self._worker is not None:
             return
-        self._worker = LibraryWorker(self.library.import_template, source, parent=self)
+        try:
+            names = sorted(native.list_sequences(), key=str.casefold)
+            if not names:
+                raise ValueError('No Native generators available')
+        except Exception as exc:
+            QMessageBox.warning(self, 'Native catalogue unavailable', str(exc))
+            return
+        name, accepted = QInputDialog.getItem(
+            self, 'Add Native sequence', 'PyPulseqPP generator', names, 0, False)
+        if accepted and name:
+            self.start_native_import(name)
+
+    def start_native_import(self, name):
+        self._start_import(self.library.import_native, name, 'Generating Native template...')
+
+    def start_import(self, source):
+        self._start_import(self.library.import_template, source, 'Validating template...')
+
+    def _start_import(self, operation, argument, status):
+        if self._worker is not None:
+            return
+        self._worker = LibraryWorker(operation, argument, parent=self)
         self._worker.succeeded.connect(self._import_succeeded)
         self._worker.failed.connect(self._import_failed)
         self._worker.finished.connect(self._import_finished)
         self.importButton.setEnabled(False)
+        self.nativeButton.setEnabled(False)
         self.refreshButton.setEnabled(False)
         self.deleteButton.setEnabled(False)
         self.editButton.setEnabled(False)
         self.insertButton.setEnabled(False)
+        self.exportBundleButton.setEnabled(False)
         self.closeButton.setEnabled(False)
-        self.statusLabel.setText('Validating template...')
+        self.treeWidget.setEnabled(False)
+        self.statusLabel.setText(status)
         self._worker.start()
 
     def _import_succeeded(self, record):
@@ -240,30 +280,73 @@ class ProtocolBrowser(QDialog):
         self._worker.deleteLater()
         self._worker = None
         self.importButton.setEnabled(True)
+        self.nativeButton.setEnabled(True)
+        self.treeWidget.setEnabled(True)
         self.refreshButton.setEnabled(True)
         self.closeButton.setEnabled(True)
         self._selection_changed()
 
     def insert_clicked(self):
         tid, pid = self.selected_id(), self.selected_protocol_id()
-        if self._worker is not None or not tid or not pid:
+        if self._worker is not None or not tid:
             return
-        if fid.is_fid(self._records.get(tid, {})):
-            self._start_fid_export(tid, pid)
+        record = self._records.get(tid)
+        if record is None or (pid is not None and (tid, pid) not in self._protocols):
+            return
+        if fid.is_fid(record):
+            if pid is not None:
+                self._start_fid_export(tid, pid)
             return
         if self.snapshot_destination is None:
             return
-        self._worker = LibraryWorker(prepare_snapshot, self.library, tid, pid,
+        if record.get('entry_kind') == NATIVE_ENTRY_KIND and not self.allow_native_drafts:
+            return
+        self._worker = LibraryWorker(prepare_draft, self.library, tid, pid,
                                      self.snapshot_destination, parent=self)
         self._worker.succeeded.connect(self._insert_succeeded)
         self._worker.failed.connect(self._insert_failed)
         self._worker.finished.connect(self._insert_finished)
-        for button in (self.importButton, self.refreshButton, self.deleteButton,
-                       self.editButton, self.insertButton, self.closeButton):
+        for button in (self.importButton, self.nativeButton, self.refreshButton, self.deleteButton,
+                       self.editButton, self.insertButton, self.exportBundleButton, self.closeButton):
             button.setEnabled(False)
         self.treeWidget.setEnabled(False)
-        self.statusLabel.setText('Preparing validated scan snapshot...')
+        self.statusLabel.setText('Preparing validated scan draft...')
         self._worker.start()
+
+    def export_bundle_clicked(self):
+        """Export a saved Native protocol without creating a queue draft."""
+        tid, pid = self.selected_id(), self.selected_protocol_id()
+        record = self._records.get(tid)
+        if (self._worker is not None or not tid or not pid or record is None
+                or record.get('entry_kind') != NATIVE_ENTRY_KIND
+                or (tid, pid) not in self._protocols):
+            return
+        share = Path.home() / 'MRI_Share'
+        directory = QFileDialog.getExistingDirectory(
+            self, 'Choose parent directory for Native offline bundle',
+            str(share if share.is_dir() else Path.home()))
+        if not directory:
+            return
+        # Stable name, no random output path. Never overwrite an earlier bundle.
+        destination = Path(directory) / ('native-bundle-' + pid)
+        self._export_destination = destination
+        self._worker = LibraryWorker(prepare_bundle, self.library, tid, pid, destination, parent=self)
+        self._worker.succeeded.connect(self._native_export_succeeded)
+        self._worker.failed.connect(self._native_export_failed)
+        self._worker.finished.connect(self._offline_export_finished)
+        for button in (self.importButton, self.nativeButton, self.refreshButton, self.deleteButton,
+                       self.editButton, self.insertButton, self.exportBundleButton, self.closeButton):
+            button.setEnabled(False)
+        self.treeWidget.setEnabled(False)
+        self.statusLabel.setText('Preparing Native offline bundle...')
+        self._worker.start()
+
+    def _native_export_succeeded(self, _):
+        self.statusLabel.setText('Exported Native offline bundle: ' + str(self._export_destination))
+
+    def _native_export_failed(self, message):
+        self.statusLabel.setText('Native bundle export rejected')
+        QMessageBox.warning(self, 'Native bundle export rejected', message)
 
     def _start_fid_export(self, tid, pid):
         directory = QFileDialog.getExistingDirectory(self, 'Choose parent directory for offline FID snapshot')
@@ -274,9 +357,9 @@ class ProtocolBrowser(QDialog):
         self._worker = LibraryWorker(prepare_snapshot, self.library, tid, pid, destination, parent=self)
         self._worker.succeeded.connect(self._fid_export_succeeded)
         self._worker.failed.connect(self._insert_failed)
-        self._worker.finished.connect(self._fid_export_finished)
-        for button in (self.importButton, self.refreshButton, self.deleteButton,
-                       self.editButton, self.insertButton, self.closeButton):
+        self._worker.finished.connect(self._offline_export_finished)
+        for button in (self.importButton, self.nativeButton, self.refreshButton, self.deleteButton,
+                       self.editButton, self.insertButton, self.exportBundleButton, self.closeButton):
             button.setEnabled(False)
         self.treeWidget.setEnabled(False)
         self.statusLabel.setText('Preparing offline FID snapshot...')
@@ -285,12 +368,13 @@ class ProtocolBrowser(QDialog):
     def _fid_export_succeeded(self, _):
         self.statusLabel.setText('Exported offline snapshot: ' + str(self._export_destination))
 
-    def _fid_export_finished(self):
+    def _offline_export_finished(self):
         self._export_destination = None
         self._import_finished()
         self.treeWidget.setEnabled(True)
 
-    def _insert_succeeded(self, _):
+    def _insert_succeeded(self, report):
+        self.prepared_bundle = report
         self.prepared_snapshot = Path(self.snapshot_destination)
 
     def _insert_failed(self, message):

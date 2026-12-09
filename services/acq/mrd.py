@@ -11,7 +11,8 @@ from pathlib import Path
 import numpy as np
 
 from common.acquisition_data import (TRAJECTORY_CONVENTION, validate_acquisition,
-                                     validate_event_alignment, volume_grid_context)
+                                     validate_event_alignment, volume_grid_context,
+                                     NATIVE_GRE2D_MRD_PROFILE)
 from sequence_backend.snapshot import require
 
 
@@ -29,6 +30,8 @@ def prepare_mrd_groups(groups):
     m = first['validation']['metadata']
     nx, ny, nz = map(int, m['encoded_matrix'])
     nread = ny*nz
+    native_gre2d = first['validation'].get('native_mrd_profile') == NATIVE_GRE2D_MRD_PROFILE
+    require(not native_gre2d or len(groups) == 1, 'Native GRE 2D MRD requires one group')
     require(nz == 1 or len(groups) == 1, 'Grouped MRD is restricted to 2D planes, not volumes')
     fov = np.asarray(m['encoded_fov_m'], dtype=float)
     rows = []
@@ -63,6 +66,8 @@ def prepare_mrd_groups(groups):
             lin=np.asarray(a.labels['LIN']), par=np.asarray(a.labels.get('PAR',np.zeros(nread,dtype=int))),
             dwell=np.asarray(a.dwell_s,dtype=float), adc_event_ids=np.asarray(a.adc_event_ids),
             trajectory_float32_max_error_cycles_m=float(np.max(np.abs(k_back-k)))))
+        if native_gre2d:
+            rows[-1].update(seg=np.asarray(a.labels['SEG']), ima=np.asarray(a.labels['IMA']))
     return rows
 
 
@@ -97,6 +102,9 @@ def _write_mrd(path, groups):
     nx, ny, nz = map(int,m['encoded_matrix'])
     nread = ny*nz
     total_readouts = len(rows)*nread
+    native_gre2d = snapshot['validation'].get('native_mrd_profile') == NATIVE_GRE2D_MRD_PROFILE
+    if native_gre2d:
+        seg, ima = rows[0]['seg'], rows[0]['ima']
     system = acquisition.system
     channels = rows[0]['data'].shape[1]
     # Flatten only chronological groups. Geometry is selected per acquisition.
@@ -118,7 +126,10 @@ def _write_mrd(path, groups):
     limits = x.encodingLimitsType(kspace_encoding_step_0=limit(nx, m['center_sample']),
           kspace_encoding_step_1=limit(ny, m['center_line']), kspace_encoding_step_2=limit(nz, m['center_partition']))
     for key in ('average', 'slice', 'contrast', 'phase', 'repetition', 'set', 'segment'):
-        setattr(limits, key, limit(len(rows) if key == 'slice' else 1, 0))
+        size = len(rows) if key == 'slice' else 1
+        if native_gre2d and key == 'segment':
+            size = int(np.max(seg)) + 1
+        setattr(limits, key, limit(size, 0))
     hdr = x.ismrmrdHeader(experimentalConditions=x.experimentalConditionsType(
         H1resonanceFrequency_Hz=system.resonance_frequency_hz))
     hdr.acquisitionSystemInformation = x.acquisitionSystemInformationType(
@@ -139,6 +150,9 @@ def _write_mrd(path, groups):
         'MRI4ALL.TrajectorySource': acquisition.trajectory_source,
     }.items():
         hdr.userParameters.userParameterString.append(x.userParameterStringType(name=key, value=value))
+    if native_gre2d:
+        hdr.userParameters.userParameterString.append(x.userParameterStringType(
+            name='MRI4ALL.NativeLabelMapping', value='SEG=idx.segment; IMA=user_int[0]; all labels in reference_labels.json'))
     path = Path(path)
     require(not path.exists() and not path.is_symlink(), 'Refusing to overwrite an MRD acquisition')
     with ismrmrd.Dataset(str(path), 'dataset', create_if_needed=True) as ds:
@@ -154,6 +168,9 @@ def _write_mrd(path, groups):
             acq.idx.kspace_encode_step_1 = int(lin[i])
             acq.idx.kspace_encode_step_2 = int(par[i])
             acq.idx.slice = row['slc']
+            if native_gre2d:
+                acq.idx.segment = int(seg[i])
+                acq.user_int[0] = int(ima[i])
             acq.read_dir = tuple(directions[:, 0])
             acq.phase_dir = tuple(directions[:, 1])
             acq.slice_dir = tuple(directions[:, 2])
@@ -168,11 +185,15 @@ def _write_mrd(path, groups):
         slice_limit = encoding.encodingLimits.slice
         require((slice_limit.minimum,slice_limit.maximum,slice_limit.center) == (0,len(rows)-1,0),
                 'MRD SLC limits changed')
-        if nz > 1:
+        if native_gre2d:
+            bound = encoding.encodingLimits.segment
+            require((bound.minimum, bound.maximum, bound.center) == (0, int(np.max(seg)), 0),
+                    'MRD Native segment limits changed')
+        if nz > 1 or native_gre2d:
             for i, key in enumerate(('center_sample','center_line','center_partition')):
                 bound = getattr(encoding.encodingLimits,f'kspace_encoding_step_{i}')
                 require((bound.minimum,bound.maximum,bound.center) == (0,m['encoded_matrix'][i]-1,m[key]),
-                        'MRD volume encoding limits changed')
+                        'MRD Native encoding limits changed' if native_gre2d else 'MRD volume encoding limits changed')
         require(read_header.acquisitionSystemInformation.systemVendor == system.vendor
                 and read_header.acquisitionSystemInformation.receiverChannels == channels,
                 'MRD system information mismatch')
@@ -188,6 +209,9 @@ def _write_mrd(path, groups):
             require(a.scan_counter == i and a.idx.slice == row['slc'], 'MRD SLC/order mismatch')
             np.testing.assert_array_equal(a.data, data[i])
             np.testing.assert_array_equal(a.traj, traj[i])
+            if native_gre2d:
+                require(a.idx.segment == int(seg[i]) and a.user_int[0] == int(ima[i]),
+                        'MRD Native SEG/IMA labels changed')
             require(a.idx.kspace_encode_step_1 == int(lin[i]) and a.idx.kspace_encode_step_2 == int(par[i])
                     and a.active_channels == a.available_channels == channels
                     and int(a.channel_mask[0]) == (1 << channels) - 1 and a.trajectory_dimensions == 3
@@ -202,6 +226,11 @@ def _write_mrd(path, groups):
                 phase_convention=acquisition.phase_convention, trajectory_source=acquisition.trajectory_source,
                 trajectory_float32_max_error_cycles_m=max(r['trajectory_float32_max_error_cycles_m'] for r in rows),
                 signal_peak=float(np.max(np.abs(data))), roundtrip='passed')
+    if native_gre2d:
+        report.update(native_mrd_profile=NATIVE_GRE2D_MRD_PROFILE,
+                      segment_counts={str(int(v)): int(np.count_nonzero(seg == v)) for v in np.unique(seg)},
+                      ima_counts={str(int(v)): int(np.count_nonzero(ima == v)) for v in np.unique(ima)},
+                      native_labels_roundtrip='passed')
     if nz > 1:
         report.update(volume_grid_profile=volume_grid_context(snapshot)['profile'],
                       execution_sha256=snapshot['execution_sha256'], backend=acquisition.backend,

@@ -9,7 +9,7 @@
   <layout class="QVBoxLayout" name="verticalLayout">
    <item>
     <widget class="QLabel" name="scopeLabel">
-     <property name="text"><string>Import Soft Delay templates and save validated parameter presets. Saved protocols can be inserted as validated scan drafts during an exam. Double-click a queued draft to run KomaMRI and MRpro (simulation only).</string></property>
+     <property name="text"><string>Import Pulseq templates or add PyPulseqPP Native generators. In an exam, select a template or saved preset to add a draft. Native drafts are offline only; scheduling is not enabled. Saving a reusable preset and exporting a bundle are optional.</string></property>
      <property name="wordWrap"><bool>true</bool></property>
     </widget>
    </item>
@@ -39,8 +39,10 @@
    <item>
     <layout class="QHBoxLayout" name="horizontalLayout">
      <item><widget class="QPushButton" name="importButton"><property name="text"><string>Import .seq</string></property></widget></item>
+     <item><widget class="QPushButton" name="nativeButton"><property name="text"><string>Add Native...</string></property></widget></item>
      <item><widget class="QPushButton" name="refreshButton"><property name="text"><string>Refresh</string></property></widget></item>
      <item><widget class="QPushButton" name="editButton"><property name="text"><string>Edit parameters...</string></property></widget></item>
+     <item><widget class="QPushButton" name="exportBundleButton"><property name="text"><string>Export Native bundle...</string></property></widget></item>
      <item><widget class="QPushButton" name="insertButton"><property name="text"><string>Insert to queue</string></property></widget></item>
      <item><widget class="QPushButton" name="deleteButton"><property name="text"><string>Remove</string></property></widget></item>
      <item><spacer name="horizontalSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>

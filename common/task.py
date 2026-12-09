@@ -15,11 +15,13 @@ from common.constants import *
 from common.types import (
     ScanTask,
     PulseqTaskInfo,
+    NativeBundleTaskInfo,
     ExamInformation,
     PatientInformation,
     SystemInformation,
 )
-from sequence_backend.snapshot import copy_snapshot, read_snapshot
+from sequence_backend.snapshot import copy_snapshot, read_snapshot, copy_bundle, read_bundle
+from sequence_backend.native_bundle import KIND as NATIVE_BUNDLE_KIND
 from sequence_backend.fid_profile import PROFILE as FID_PROFILE
 
 
@@ -70,16 +72,35 @@ def create_task(
                               mri4all_taskdata.OTHER):
                 (stage / subfolder).mkdir()
             if imported:
-                snapshot = copy_snapshot(pulseq_snapshot, stage / mri4all_taskdata.SEQ)
-                if snapshot.get('profile') == FID_PROFILE:
-                    raise ValueError('FID snapshot is offline only; imported queue backend not enabled')
-                if snapshot["parameters_s"] != scan_task.parameters:
-                    raise ValueError("Scan parameters differ from execution snapshot")
-                scan_task.pulseq = PulseqTaskInfo(
-                    template_id=snapshot["template_id"],
-                    protocol_id=snapshot["protocol_id"],
-                    execution_sha256=snapshot["execution_sha256"],
-                )
+                seqdir = stage / mri4all_taskdata.SEQ
+                marker = Path(pulseq_snapshot) / "manifest.json"
+                if marker.exists() or marker.is_symlink():
+                    # Native has no single execution SHA or legacy scheduling state.
+                    # copy_bundle requires a new destination, not an empty directory.
+                    seqdir.rmdir()
+                    bundle = copy_bundle(pulseq_snapshot, seqdir)
+                    if (bundle["bundle_kind"] != NATIVE_BUNDLE_KIND
+                            or bundle["parameter_values"] != scan_task.parameters):
+                        raise ValueError("Scan parameters differ from Native bundle")
+                    scan_task.native_bundle = NativeBundleTaskInfo(
+                        template_id=bundle["template_id"],
+                        protocol_id=bundle["protocol_id"],
+                        bundle_id=bundle["bundle_id"],
+                        sequence_name=bundle["sequence_name"],
+                        provider_version=bundle["provider_version"],
+                    )
+                    read_native_draft(stage, scan_task)
+                else:
+                    snapshot = copy_snapshot(pulseq_snapshot, seqdir)
+                    if snapshot.get('profile') == FID_PROFILE:
+                        raise ValueError('FID snapshot is offline only; imported queue backend not enabled')
+                    if snapshot["parameters_s"] != scan_task.parameters:
+                        raise ValueError("Scan parameters differ from execution snapshot")
+                    scan_task.pulseq = PulseqTaskInfo(
+                        template_id=snapshot["template_id"],
+                        protocol_id=snapshot["protocol_id"],
+                        execution_sha256=snapshot["execution_sha256"],
+                    )
             with (stage / mri4all_files.TASK).open("w", encoding="utf-8") as task_file:
                 json.dump(scan_task.model_dump(), task_file, indent=4, allow_nan=False)
             if folder_name.exists() or folder_name.is_symlink():
@@ -91,8 +112,27 @@ def create_task(
     return scan_name
 
 
+def read_native_draft(folder, scan_task: ScanTask):
+    """Verify the archived Native bundle independently of the library or task state."""
+    info = getattr(scan_task, "native_bundle", None)
+    if (info is None or scan_task.sequence != mri4all_defs.IMPORTED_PULSEQ
+            or scan_task.pulseq is not None):
+        raise ValueError("Not a Native bundle task")
+    bundle = read_bundle(Path(folder) / mri4all_taskdata.SEQ)
+    if bundle["bundle_kind"] != NATIVE_BUNDLE_KIND:
+        raise ValueError("Native draft requires a Native sequence bundle")
+    for key in ("template_id", "protocol_id", "bundle_id", "sequence_name", "provider_version"):
+        if bundle[key] != getattr(info, key):
+            raise ValueError(f"Native draft bundle {key} mismatch")
+    if bundle["parameter_values"] != scan_task.parameters:
+        raise ValueError("Native draft parameter bundle mismatch")
+    return bundle
+
+
 def read_imported_snapshot(folder, scan_task: ScanTask):
-    """Read and verify a draft without needing the original sequence library."""
+    """Read a legacy imported execution; Native drafts cannot use this gate."""
+    if getattr(scan_task, "native_bundle", None) is not None:
+        raise ValueError("Native draft is offline only; scheduling is not enabled")
     if scan_task is None or scan_task.sequence != mri4all_defs.IMPORTED_PULSEQ or scan_task.pulseq is None:
         raise ValueError("Not an imported Pulseq task")
     snapshot = read_snapshot(Path(folder) / mri4all_taskdata.SEQ)
@@ -167,6 +207,8 @@ def schedule_marcos_compile(folder):
 
 def schedule_marcos_run(folder):
     """Queue an explicit request; the commissioned site adapter must authorize it in ACQ."""
+    if getattr(read_task(folder), "native_bundle", None) is not None:
+        raise ValueError("Native draft is offline only; scheduling is not enabled")
     from services.acq.marcos_live import live_unavailable_reason
     reason = live_unavailable_reason()
     if reason:
@@ -309,6 +351,7 @@ def set_task_state(folder: str, state: str, value: bool) -> bool:
     if state == mri4all_files.PREPARED and value:
         scan_task = read_task(folder)
         if (scan_task is None or scan_task.pulseq is not None
+                or getattr(scan_task, "native_bundle", None) is not None
                 or scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ):
             log.error("Imported Pulseq tasks must use the explicit backend scheduling interface")
             return False

@@ -4,6 +4,11 @@ This is the first end-to-end Native Soft Delay experiment. It deliberately
 covers only `gre2D_sequence`, its default parameter set, and the local TR
 neighbourhood confirmed by the completed R4 probe report.
 
+Phase B3.1: the compiler now lives in `sequence_backend/native_soft_delay.py`
+and is shared with the formal adapter. See [Native Soft Delay compiler](native-soft-delay.md)
+for the report-independent API. The POC commands and reports below remain
+available for report-driven regression.
+
 The POC reuses the installed PyPulseqPP generator, the R4 report, and the
 existing registry parser. Its GRE 2D timing check explicitly pairs acquired
 readouts with their preceding excitation pulses, allowing non-acquiring dummy

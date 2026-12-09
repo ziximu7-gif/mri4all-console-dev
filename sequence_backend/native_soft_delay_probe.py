@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 import math
@@ -25,71 +24,16 @@ import numpy as np
 from . import parameter_schema as typed
 from . import pypulseqpp_adapter as native
 from .registry import ImportRejected
+from .soft_delay import PHYSICAL_SLOTS as _PHYSICAL_SLOTS, _event_list
+from .native_soft_delay import library_differences as _library_differences, block_raster as _block_raster
 
 _SCHEMA_VERSION = 2
-_ARRAY_FIELDS = (
-    "blocks", "rf", "trapezoid_ids", "trapezoids",
-    "arbitrary_gradient_ids", "arbitrary_gradients", "adc", "extensions",
-    "triggers", "rotations", "label_set_values", "label_inc_values",
-    "soft_delays",
-)
-_VALUE_FIELDS = (
-    "rf_use", "extension_types", "label_set_labels", "label_inc_labels",
-    "soft_delay_hints",
-)
+
 _RETRYABLE_PARAMETER_STATUSES = {"probe_failed", "confirmation_failed"}
-_PHYSICAL_SLOTS = ("rf", "gx", "gy", "gz", "adc")
 
 
 def _utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _event_list(value):
-    if value is None:
-        return []
-    if isinstance(value, Mapping):
-        return list(value.values())
-    if isinstance(value, (list, tuple)):
-        return list(value)
-    return [value]
-
-
-def _same_array(left, right):
-    return np.array_equal(np.asarray(left), np.asarray(right), equal_nan=True)
-
-
-def _library_differences(left, right):
-    """Return changed SequenceLibraries fields, excluding block durations.
-
-    ``blocks`` contains the per-block RF/gradient/ADC/extension references;
-    the other fields contain the referenced event libraries and shape data.
-    Block durations are deliberately compared separately.
-    """
-    changed = []
-    if left.layout != right.layout:
-        changed.append("layout")
-    for name in _ARRAY_FIELDS:
-        if not _same_array(getattr(left, name), getattr(right, name)):
-            changed.append(name)
-    for name in _VALUE_FIELDS:
-        if getattr(left, name) != getattr(right, name):
-            changed.append(name)
-    for name in ("shapes", "rf_shims"):
-        a, b = getattr(left, name), getattr(right, name)
-        if len(a) != len(b):
-            changed.append(name)
-            continue
-        if name == "shapes":
-            same = all(
-                x.num_samples == y.num_samples and _same_array(x.data, y.data)
-                for x, y in zip(a, b)
-            )
-        else:
-            same = all(_same_array(x, y) for x, y in zip(a, b))
-        if not same:
-            changed.append(name)
-    return changed
 
 
 def _topology_changed(left, right):
@@ -109,16 +53,6 @@ def _changed_duration_ids(base, changed):
     # Block durations are raster-rounded. The tolerance only removes floating
     # representation noise; it is intentionally much smaller than one raster.
     return [int(index) + 1 for index in np.flatnonzero(np.abs(after - before) > 1e-12)]
-
-
-def _block_raster(sequence):
-    raster = getattr(sequence, "block_duration_raster", None)
-    if raster is None:
-        system = getattr(sequence, "system", None)
-        raster = getattr(system, "block_duration_raster", None)
-    if raster is None or not math.isfinite(float(raster)) or float(raster) <= 0:
-        raise ImportRejected("Cannot read a positive BlockDurationRaster from native sequence")
-    return float(raster)
 
 
 def _is_soft_delay_eligible(sequence, tables, block_id):

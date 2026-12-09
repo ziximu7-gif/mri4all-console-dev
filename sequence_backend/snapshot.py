@@ -24,6 +24,9 @@ def read_snapshot(directory, *, _allow_planned=True):
     """Verify stored byte identities and report linkage, not scanner safety."""
     directory = Path(directory)
     require(directory.is_dir() and not directory.is_symlink(), 'Missing scan snapshot')
+    marker = directory / 'manifest.json'
+    require(not marker.exists() and not marker.is_symlink(),
+            'Versioned sequence bundles are offline only; use read_bundle')
     for name in FILES:
         path = directory / name
         require(path.is_file() and not path.is_symlink(), f'Missing or invalid snapshot file: {name}')
@@ -86,6 +89,17 @@ def prepare_snapshot(library, template_id, protocol_id, destination):
     require(destination.parent.is_dir() and not destination.exists() and not destination.is_symlink(),
             'Choose a new snapshot directory')
     protocol = library.get_protocol(template_id, protocol_id)
+    from .library import NATIVE_ENTRY_KIND
+    require(protocol.get('entry_kind') != NATIVE_ENTRY_KIND,
+            'Native execution is offline only; Native task snapshots are not enabled')
+    return _prepare_snapshot_request(library, template_id, protocol, destination)
+
+
+def _prepare_snapshot_request(library, template_id, protocol, destination):
+    destination = Path(destination).absolute()
+    require(destination.parent.is_dir() and not destination.exists() and not destination.is_symlink(),
+            'Choose a new snapshot directory')
+    require(protocol['template_id'] == template_id, 'Snapshot request template mismatch')
     with tempfile.TemporaryDirectory(prefix='.snapshot-', dir=destination.parent) as tmp:
         stage = Path(tmp) / 'candidate'
         value_key = 'parameter_values' if fid.is_fid(protocol) else 'parameters_s'
@@ -121,4 +135,80 @@ def copy_snapshot(source, destination):
         shutil.copyfile(source / DERIVATION_FILE, destination / DERIVATION_FILE)
     after = read_snapshot(destination)
     require(after == before and read_snapshot(source) == before, 'Snapshot changed during copy')
+    return after
+
+
+def prepare_bundle(library, template_id, protocol_id, destination):
+    """Versioned offline archive: Native bundles or existing legacy snapshots.
+
+    This is not a task/queue admission entry point. Keep prepare_snapshot's
+    existing contract for the currently admitted External profiles.
+    """
+    from .library import NATIVE_ENTRY_KIND
+    from .native_bundle import prepare_native_bundle
+
+    protocol = library.get_protocol(template_id, protocol_id)
+    if protocol.get('entry_kind') == NATIVE_ENTRY_KIND:
+        return prepare_native_bundle(library, template_id, protocol_id, destination)
+    return dict(prepare_snapshot(library, template_id, protocol_id, destination),
+                bundle_kind='legacy_snapshot')
+
+
+def prepare_draft(library, template_id, protocol_id, destination):
+    """Prepare an exam draft from a preset or a template's defaults.
+
+    This grants no scheduling permission. Native requests use the full bundle;
+    existing External profiles retain the five-file snapshot. FID stays export-only.
+    No hidden library preset is created when protocol_id is None.
+    """
+    from uuid import uuid4
+    from .library import NATIVE_ENTRY_KIND, _parameter_values, _protocol_name
+    from .native_bundle import prepare_native_request_bundle
+
+    entry = library.get(template_id)
+    require(not fid.is_fid(entry), 'FID is offline export only')
+    if protocol_id is not None:
+        return prepare_bundle(library, template_id, protocol_id, destination)
+    if entry.get('entry_kind') == NATIVE_ENTRY_KIND:
+        return prepare_native_request_bundle(library, template_id, {}, destination)
+    protocol = dict(schema_version=1, id=uuid4().hex, template_id=template_id,
+                    name=_protocol_name(entry['name']),
+                    parameters_s=_parameter_values(entry, {}))
+    return dict(_prepare_snapshot_request(library, template_id, protocol, destination),
+                bundle_kind='legacy_snapshot')
+
+
+def read_bundle(directory):
+    """Dispatch by the archive format, never by a guessed execution filename."""
+    from .native_bundle import read_native_bundle
+
+    directory = Path(directory)
+    marker = directory / 'manifest.json'
+    if marker.exists() or marker.is_symlink():
+        return read_native_bundle(directory)
+    return dict(read_snapshot(directory), bundle_kind='legacy_snapshot')
+
+
+def copy_bundle(source, destination):
+    """Publish a verified archive copy into a new directory atomically."""
+    from .native_bundle import KIND
+
+    source = Path(source).expanduser().absolute()
+    destination = Path(destination).expanduser().absolute()
+    require(destination.parent.is_dir() and not destination.exists() and not destination.is_symlink(),
+            'Choose a new bundle copy directory')
+    require(not destination.resolve().is_relative_to(source.resolve()),
+            'Bundle copy cannot be placed inside its source')
+    before = read_bundle(source)
+    with tempfile.TemporaryDirectory(prefix='.bundle-copy-', dir=destination.parent) as tmp:
+        stage = Path(tmp) / 'candidate'
+        if before['bundle_kind'] == KIND:
+            shutil.copytree(source, stage, symlinks=True)
+        else:
+            stage.mkdir()
+            copy_snapshot(source, stage)
+        after = read_bundle(stage)
+        require(after == before and read_bundle(source) == before, 'Bundle changed during copy')
+        require(not destination.exists() and not destination.is_symlink(), 'Bundle copy already exists')
+        stage.rename(destination)
     return after

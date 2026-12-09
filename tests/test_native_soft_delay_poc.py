@@ -374,11 +374,11 @@ class FakeLibrarySnapshot:
 
 
 def test_roundtrip_comparison_allows_only_added_soft_delay_extension(monkeypatch):
-    import sequence_backend.native_soft_delay_probe as probe
+    import sequence_backend.native_soft_delay as engine
 
     monkeypatch.setattr(
-        probe,
-        "_library_differences",
+        engine,
+        "library_differences",
         lambda _left, _right: [
             "blocks", "extensions", "soft_delays", "extension_types",
             "soft_delay_hints",
@@ -394,9 +394,9 @@ def test_roundtrip_comparison_allows_only_added_soft_delay_extension(monkeypatch
 
 
 def test_roundtrip_comparison_rejects_physical_block_id_changes(monkeypatch):
-    import sequence_backend.native_soft_delay_probe as probe
+    import sequence_backend.native_soft_delay as engine
 
-    monkeypatch.setattr(probe, "_library_differences", lambda _left, _right: ["blocks"])
+    monkeypatch.setattr(engine, "library_differences", lambda _left, _right: ["blocks"])
     baseline = FakeLibrarySnapshot()
     changed = FakeLibrarySnapshot(physical_changed=True)
     with pytest.raises(ImportRejected, match="RF/gradient/ADC block IDs values changed"):
@@ -404,9 +404,9 @@ def test_roundtrip_comparison_rejects_physical_block_id_changes(monkeypatch):
 
 
 def test_roundtrip_comparison_rejects_non_soft_delay_extension_changes(monkeypatch):
-    import sequence_backend.native_soft_delay_probe as probe
+    import sequence_backend.native_soft_delay as engine
 
-    monkeypatch.setattr(probe, "_library_differences", lambda _left, _right: ["extensions"])
+    monkeypatch.setattr(engine, "library_differences", lambda _left, _right: ["extensions"])
     baseline = FakeLibrarySnapshot()
     changed = FakeLibrarySnapshot(label_extension_id=9)
     changed.extension_types = {"LABELSET": 9, "DELAYS": 2}

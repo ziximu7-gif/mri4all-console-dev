@@ -28,7 +28,8 @@ import common.task as task
 from common.constants import *
 from common.config import Configuration, DicomTarget
 from sequences import SequenceBase
-from sequence_backend.snapshot import read_snapshot
+from sequence_backend.snapshot import read_bundle
+from sequence_backend.native_bundle import KIND as NATIVE_BUNDLE_KIND
 
 
 app = None
@@ -267,7 +268,13 @@ def create_new_scan(requested_sequence: str, overwrite_name: str = "") -> bool:
 
 
 def create_new_imported_scan(snapshot_path, overwrite_name: str = "") -> bool:
-    snapshot = read_snapshot(snapshot_path)
+    snapshot = read_bundle(snapshot_path)
+    if snapshot["bundle_kind"] == NATIVE_BUNDLE_KIND:
+        return _create_scan(mri4all_defs.IMPORTED_PULSEQ,
+                            overwrite_name or snapshot["name"],
+                            snapshot["parameter_values"],
+                            "Native offline draft; simulation and hardware scheduling not enabled",
+                            pulseq_snapshot=snapshot_path)
     from sequence_backend.fid_profile import PROFILE as FID_PROFILE
     if snapshot.get('profile') == FID_PROFILE:
         raise ValueError('FID snapshot is offline only; imported queue backend not enabled')
@@ -312,6 +319,10 @@ def duplicate_sequence_dir(template_path: str) -> bool:
         return False
     if template_scan_data.sequence == mri4all_defs.IMPORTED_PULSEQ:
         try:
+            if template_scan_data.native_bundle is not None:
+                task.read_native_draft(template_path, template_scan_data)
+                return create_new_imported_scan(
+                    Path(template_path) / mri4all_taskdata.SEQ, template_scan_data.protocol_name)
             snapshot = task.read_imported_snapshot(template_path, template_scan_data)
             from common.planned_task import require_committed_plan
             from sequence_backend.planned_snapshot import SOURCE_DIRECTORY

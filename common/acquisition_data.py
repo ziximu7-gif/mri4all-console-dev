@@ -12,6 +12,7 @@ from sequence_backend.slice_geometry import orthogonal_encoding_frame
 
 TRAJECTORY_CONVENTION = 'logical_xyz_cycles_per_m_times_encoded_fov_m'
 PHASE_CONVENTION = 'adc_demodulated_complex'
+NATIVE_GRE2D_MRD_PROFILE = 'native_gre2d_full_cartesian_mrd_v1'
 TRAJECTORY_SOURCES = {'koma_simulated', 'nominal_execution', 'measured', 'analytic_fixture'}
 
 
@@ -158,6 +159,20 @@ def validate_acquisition(a, snapshot, *, slice_index=0):
         require(nx >= 2 and ny >= 2 and nz == 1 and m['recon_matrix'][2] == 1,
                 'Only the current single-plane Cartesian writer profile is supported')
         require('volume_grid' not in snapshot['validation'], 'Unexpected volume grid on a plane')
+    native_gre2d = snapshot['validation'].get('native_mrd_profile') == NATIVE_GRE2D_MRD_PROFILE
+    if native_gre2d:
+        require(slice_index == 0 and not volume and (nx, ny, nz) == (256, 128, 1)
+                and list(m['recon_matrix']) == [128, 128, 1]
+                and m.get('readout_oversampling_factor') == 2.
+                and a.backend == 'koma' and a.trajectory_source == 'koma_simulated',
+                'Native GRE 2D MRD profile mismatch')
+        require({'SEG', 'IMA', 'SLC', 'LIN'} <= set(a.labels),
+                'Missing Native GRE 2D labels')
+        require([m['center_sample'], m['center_line'], m['center_partition']] == [128,64,0],
+                'Native GRE 2D center indices mismatch')
+        np.testing.assert_allclose(m['encoded_fov_m'],
+                                   np.asarray(m['recon_fov_m'], dtype=float)*[2.,1.,1.],
+                                   atol=1e-12, rtol=0, err_msg='Native encoded/recon FOV mismatch')
     nread = ny*nz
     fov = np.asarray(m['encoded_fov_m'], dtype=float)
     require(fov.shape == (3,) and np.all(np.isfinite(fov)) and np.all(fov > 0), 'Invalid encoded FOV')
@@ -197,8 +212,13 @@ def validate_acquisition(a, snapshot, *, slice_index=0):
             require(np.all(v == slice_index), 'Unexpected SLC for acquisition group')
         elif name == 'IMA' and not volume:
             require(np.all((v == 0) | (v == 1)), 'Invalid IMA label')
+        elif native_gre2d and name == 'SEG':
+            require(np.all((v == 0) | (v == 1)), 'Invalid Native SEG label')
         else:
             require(np.all(v == 0), f'Unsupported active ADC label {name}')
+    if native_gre2d:
+        require(np.array_equal(np.asarray(a.labels['SEG']), 1 - np.asarray(a.labels['IMA'])),
+                'Native GRE 2D SEG/IMA relationship changed')
     r = np.asarray(a.logical_to_scanner, dtype=float)
     require(r.shape == (3, 3) and np.all(np.isfinite(r)), 'Invalid logical frame')
     positioned = snapshot['validation'].get('fov_position') or {}

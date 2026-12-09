@@ -71,6 +71,12 @@ def process_acquisition(scan_name: str) -> bool:
         move_to_fail(scan_name)
         return False
     log.info(f"Requested sequence: {scan_task.sequence}")
+    # Native tasks have a separate, explicitly CPU-only raw acquisition gate.
+    if getattr(scan_task, "native_bundle", None) is not None:
+        from services.acq.native_koma import process_native_task
+        return process_native_task(
+            os.path.join(mri4all_paths.DATA_ACQ, scan_name), scan_task,
+            communicator.send_status)
     # Imported tasks never enter legacy generation, shim, or hardware code.
     if scan_task.pulseq is not None or scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ:
         from services.acq.imported import process_imported_task
