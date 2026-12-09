@@ -72,9 +72,10 @@ def process_reconstruction(scan_name: str) -> bool:
         return False
 
     if getattr(scan_task, "native_bundle", None) is not None:
-        log.error("Native draft reconstruction is not enabled")
-        move_to_fail(scan_name)
-        return False
+        from services.recon.native_gre2d import process_native_reconstruction
+        return process_native_reconstruction(
+            mri4all_paths.DATA_RECON + "/" + scan_name, scan_task
+        )
     if scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ:
         from services.recon.imported import process_imported_reconstruction
         return process_imported_reconstruction(

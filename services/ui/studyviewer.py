@@ -9,6 +9,10 @@ from PyQt5.QtGui import *  # type: ignore
 import qtawesome as qta  # type: ignore
 
 from common.task import read_task
+from common.native_reconstruction import (
+    can_schedule_native_reconstruction,
+    schedule_native_reconstruction,
+)
 from common.types import (
     ScanTask,
 )
@@ -158,6 +162,16 @@ class StudyViewer(QDialog):
         self.openNativeResultButton.clicked.connect(self.open_native_offline_result)
         self.horizontalLayout_5.insertWidget(1, self.openNativeResultButton)
 
+        self.reconstructNativeButton = QPushButton("Reconstruct")
+        self.reconstructNativeButton.setToolTip(
+            "Queue the selected completed Native GRE 2D CPU raw task for offline MRpro reconstruction"
+        )
+        self.reconstructNativeButton.setIcon(qta.icon("fa5s.cogs"))
+        self.reconstructNativeButton.setIconSize(QSize(20, 20))
+        self.reconstructNativeButton.setEnabled(False)
+        self.reconstructNativeButton.clicked.connect(self.reconstruct_native_clicked)
+        self.horizontalLayout_5.insertWidget(2, self.reconstructNativeButton)
+
         loadToViewerMenu = QMenu()
         loadToViewerMenu.addAction("Viewer 1", self.loadtoviewer1_clicked)
         loadToViewerMenu.addAction("Viewer 2", self.loadtoviewer2_clicked)
@@ -186,6 +200,7 @@ class StudyViewer(QDialog):
                 self.exportPushButton,
                 self.loadToViewerButton,
                 self.cloneScanButton,
+                self.reconstructNativeButton,
                 self.dicomTargetComboBox,
                 self.sendDicomsButton,
             ):
@@ -321,9 +336,14 @@ class StudyViewer(QDialog):
 
     def result_selected(self, row: int):
         exam_index = self.get_selected_exam_index()
+        scan_row = self.scanListWidget.currentRow()
+        if (exam_index < 0 or exam_index >= len(self.exams)
+                or scan_row < 0 or scan_row >= len(self.exams[exam_index].scans)
+                or row < 0):
+            return
         exam = self.exams[exam_index]
-        scan = exam.scans[self.scanListWidget.currentRow()]
-        if scan.task.results:
+        scan = exam.scans[scan_row]
+        if scan.task.results and row < len(scan.task.results):
             result_data = scan.task.results[row]
             scan_path = str(scan.dir) + "/" + result_data.file_path
             if self.loaded_path != scan_path:
@@ -335,9 +355,18 @@ class StudyViewer(QDialog):
 
     def scan_selected(self, row: int):
         self.resultListWidget.clear()
+        self.reconstructNativeButton.setEnabled(False)
+        self.reconstructNativeButton.setText("Reconstruct")
         exam_index = self.get_selected_exam_index()
+        if (exam_index < 0 or exam_index >= len(self.exams)
+                or row < 0 or row >= len(self.exams[exam_index].scans)):
+            self.viewer.clear_view()
+            return
         exam = self.exams[exam_index]
         scan = exam.scans[row]
+        self.reconstructNativeButton.setEnabled(
+            can_schedule_native_reconstruction(scan.dir, scan.task)
+        )
 
         if not scan.task.results:
             self.viewer.clear_view()
@@ -345,6 +374,56 @@ class StudyViewer(QDialog):
             for result in scan.task.results:
                 self.resultListWidget.addItem(result.name + "  (" + result.type.upper() + ")")
         self.resultListWidget.setCurrentRow(0)
+
+    def reconstruct_native_clicked(self):
+        exam_index = self.get_selected_exam_index()
+        scan_row = self.scanListWidget.currentRow()
+        if (exam_index < 0 or exam_index >= len(self.exams)
+                or scan_row < 0 or scan_row >= len(self.exams[exam_index].scans)):
+            return
+        scan = self.exams[exam_index].scans[scan_row]
+        if not can_schedule_native_reconstruction(scan.dir, scan.task):
+            self.reconstructNativeButton.setEnabled(False)
+            QMessageBox.warning(
+                self,
+                "Native reconstruction unavailable",
+                "The selected scan is not an eligible completed Native GRE 2D raw-only task.",
+            )
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "Queue Native GRE 2D reconstruction",
+            "Move this completed Native CPU raw-only task into the existing Recon Queue "
+            "for offline ISMRMRD conversion and MRpro reconstruction? "
+            "No scanner hardware will be accessed.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+
+        try:
+            target = schedule_native_reconstruction(
+                scan.dir,
+                expected_bundle_id=scan.task.native_bundle.bundle_id,
+            )
+            self.reconstructNativeButton.setEnabled(False)
+            self.reconstructNativeButton.setText("Queued")
+            QMessageBox.information(
+                self,
+                "Native reconstruction queued",
+                "The task was moved to the existing Recon Queue. "
+                "After reconstruction finishes, reopen Study Viewer to see its ResultItem.\n\n"
+                + target.name,
+            )
+        except Exception as exc:
+            log.exception("Unable to queue Native GRE 2D reconstruction")
+            QMessageBox.warning(
+                self,
+                "Unable to queue Native reconstruction",
+                str(exc),
+            )
 
     def exam_selected(self):
         index = self.get_selected_exam_index()

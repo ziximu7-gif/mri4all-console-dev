@@ -152,7 +152,7 @@ class NativeBundleTaskInfo(BaseModel):
     bundle_id: str
     sequence_name: str
     provider_version: str
-    status: Literal["offline_draft", "koma_queued", "koma_running", "acquired_raw_only", "koma_failed"] = "offline_draft"
+    status: Literal["offline_draft", "koma_queued", "koma_running", "acquired_raw_only", "koma_failed", "recon_queued", "recon_running", "reconstructed", "recon_failed"] = "offline_draft"
     koma_preview: Optional[KomaPreviewOptions] = None
 
 

@@ -17,8 +17,8 @@ from common.acquisition_data import (
     audit_acquisition_grid,
 )
 from sequence_backend.native_bundle import require
-from sequence_backend.native_koma import PROFILE as RAW_PROFILE
-from services.acq.native_mrd import load_cached_acquisition
+from sequence_backend.native_koma import PROFILE as RAW_PROFILE, check_profile
+from services.acq.native_mrd import load_cached_acquisition, prepare_native_mrd
 from .pulseq_reconstruction import (
     _reconstruct_aligned_2d,
     check_header,
@@ -452,6 +452,151 @@ def reconstruct_native_gre2d(bundle_directory, raw_directory, mrd_directory,
                 'Reconstruction output already exists')
         stage.rename(output)
     return result
+
+
+def process_native_reconstruction(folder, scan_task, *, progress=None):
+    # Run C3.2 + C3.3 inside an explicitly queued Native ScanTask.
+    import time
+
+    from common import helper, queue, task
+    from common.constants import mri4all_defs, mri4all_paths, mri4all_taskdata
+    from common.logger import get_logger
+    from common.types import ResultItem
+
+    log = get_logger()
+    folder = Path(folder).absolute()
+    if (not folder.is_dir() or folder.is_symlink()
+            or folder.parent.resolve() != Path(mri4all_paths.DATA_RECON).resolve()):
+        log.error("Native reconstruction must be dispatched from DATA_RECON")
+        return False
+
+    started = time.monotonic()
+    emit = progress if progress is not None else log.info
+    try:
+        current = task.read_task(folder)
+        require(current is not None and current == scan_task,
+                "Native ScanTask changed before reconstruction dispatch")
+        info = scan_task.native_bundle
+        require(info is not None and scan_task.pulseq is None
+                and scan_task.sequence == mri4all_defs.IMPORTED_PULSEQ
+                and info.status == "recon_queued"
+                and info.koma_preview is not None
+                and scan_task.journal.fail_stage == "none"
+                and scan_task.journal.acquisition_end
+                and not scan_task.journal.failed_at
+                and not scan_task.journal.reconstruction_start
+                and not scan_task.results,
+                "Native reconstruction requires an explicitly queued raw-only task")
+
+        bundle_dir = folder / mri4all_taskdata.SEQ
+        raw_dir = folder / mri4all_taskdata.RAWDATA
+        other_dir = folder / mri4all_taskdata.OTHER
+        require(other_dir.is_dir() and not other_dir.is_symlink(),
+                "Native task OTHER directory is missing or unsafe")
+        mrd_dir = other_dir / "native_mrd"
+        output_dir = other_dir / "native_gre2d_mrpro"
+        require(not mrd_dir.exists() and not mrd_dir.is_symlink()
+                and not output_dir.exists() and not output_dir.is_symlink(),
+                "Native reconstruction outputs already exist; refusing to overwrite")
+
+        bundle = task.read_native_draft(folder, scan_task)
+        check_profile(bundle)
+        require(bundle["bundle_id"] == info.bundle_id,
+                "Native task bundle identity mismatch")
+
+        info.status = "recon_running"
+        scan_task.journal.reconstruction_start = helper.get_datetime()
+        if not task.write_task(folder, scan_task):
+            raise RuntimeError("Unable to persist Native reconstruction start")
+
+        emit("[C3.2] Preparing ISMRMRD from the verified cached Native raw acquisition")
+        mrd_report = prepare_native_mrd(
+            bundle_dir, raw_dir, mrd_dir, progress=emit
+        )
+        require(mrd_report.get("status") == "offline_native_mrd"
+                and mrd_report.get("bundle_id") == info.bundle_id
+                and mrd_report.get("simulation") == "reused_verified_cache",
+                "C3.2 Native MRD conversion did not pass its admission checks")
+
+        emit("[C3.3] Reconstructing the verified Native GRE 2D MRD with MRpro")
+        result = reconstruct_native_gre2d(
+            bundle_dir, raw_dir, mrd_dir, output_dir, progress=emit
+        )
+        require(result.get("status") == "reconstructed_offline_native_gre2d"
+                and result.get("bundle_id") == info.bundle_id
+                and result.get("execution_sha256") == mrd_report.get("execution_sha256")
+                and result.get("mrd_sha256") == mrd_report.get("mrd", {}).get("sha256")
+                and result.get("acquisition") == "not_authorized"
+                and result.get("hardware") == "not_checked"
+                and result.get("image_shape") == [128, 128]
+                and result.get("lin_complete") is True,
+                "C3.3 Native MRpro result failed task/provenance admission")
+
+        report_path = checked_file(output_dir / "reconstruction.json")
+        saved_report = json.loads(report_path.read_text(encoding="utf-8"))
+        require(saved_report == result, "C3.3 reconstruction report read-back mismatch")
+        hashes = result.get("files_sha256")
+        require(isinstance(hashes, dict), "C3.3 output hashes are missing")
+        for name in ("image_complex.npy", "image_magnitude.npy", "preview.png"):
+            output_file = checked_file(output_dir / name)
+            require(digest(output_file) == hashes.get(name),
+                    "C3.3 output hash mismatch: " + name)
+
+        metadata = result["metadata"]
+        description = (
+            "Offline KomaMRI CPU simulation; synthetic scanner frame, not patient geometry. "
+            f"TE={metadata['te_s'] * 1000:.6g} ms, "
+            f"TR={metadata['tr_s'] * 1000:.6g} ms."
+        )
+        info.status = "reconstructed"
+        scan_task.processing.recon_mode = "mrpro_native_gre2d"
+        scan_task.results = [ResultItem(
+            type="image",
+            name="Native GRE 2D magnitude",
+            description=description,
+            file_path=(output_dir / "image_magnitude.npy").relative_to(folder).as_posix(),
+            autoload_viewer=1,
+            primary=True,
+        )]
+        scan_task.other["native_reconstruction"] = {
+            "status": result["status"],
+            "report_path": report_path.relative_to(folder).as_posix(),
+            "mrd_report_path": (mrd_dir / "mrd_report.json").relative_to(folder).as_posix(),
+            "bundle_id": result["bundle_id"],
+            "execution_sha256": result["execution_sha256"],
+            "mrd_sha256": result["mrd_sha256"],
+        }
+        scan_task.journal.reconstruction_end = helper.get_datetime()
+        if not task.write_task(folder, scan_task):
+            raise RuntimeError("Unable to persist Native reconstruction result")
+        emit("Native GRE 2D MRpro reconstruction complete; hardware was not accessed")
+        if not queue.move_task(str(folder), mri4all_paths.DATA_COMPLETE):
+            # queue.move_task may leave its own LOCK if the directory rename fails.
+            # Remove it here because this worker owns the DATA_RECON task.
+            lock_path = folder / "LOCK"
+            if lock_path.exists():
+                lock_path.unlink()
+            raise RuntimeError("Unable to move reconstructed Native task to DATA_COMPLETE")
+        return True
+    except Exception as exc:
+        log.exception("Native GRE 2D reconstruction failed")
+        if scan_task is not None and getattr(scan_task, "native_bundle", None) is not None:
+            scan_task.native_bundle.status = "recon_failed"
+            scan_task.results = []
+            scan_task.processing.recon_mode = ""
+            scan_task.other["native_reconstruction_failure"] = {
+                "error_type": type(exc).__name__,
+                "message": str(exc)[:1000],
+                "elapsed_s": round(time.monotonic() - started, 3),
+            }
+            scan_task.journal.failed_at = helper.get_datetime()
+            scan_task.journal.fail_stage = "reconstruction"
+            if not task.write_task(folder, scan_task):
+                log.error("Unable to persist Native reconstruction failure state")
+        if folder.exists() and folder.parent.resolve() == Path(mri4all_paths.DATA_RECON).resolve():
+            if not queue.move_task(str(folder), mri4all_paths.DATA_FAILURE):
+                log.error("Unable to move failed Native reconstruction task to DATA_FAILURE")
+        return False
 
 
 def main(argv=None):
