@@ -204,3 +204,68 @@ def test_publish_and_detect_input_change(cached,monkeypatch):
     with pytest.raises(ImportRejected,match='hash mismatch'):
         adapter.prepare_native_mrd(source,raw,other)
     assert not other.exists()
+
+# C3.3 Native GRE 2D offline MRpro reconstruction regressions.
+from services.recon.native_gre2d import reconstruct_native_gre2d
+
+
+@pytest.mark.parametrize('single_segment', [False, True])
+def test_native_gre2d_mrpro_reconstruction(cached, tmp_path, single_segment):
+    source, raw, mrd_dir, reference, _, raw_report = cached
+
+    if single_segment:
+        reference['labels']['SEG'][:] = 1
+        reference['labels']['IMA'][:] = 0
+        _json(raw/'reference_labels.json', dict(
+            source='pypulseqpp_execution_adc_evolution',
+            koma_cross_checked=['LIN', 'SLC'],
+            labels={key: values.astype(int).tolist()
+                    for key, values in reference['labels'].items()},
+        ))
+        raw_report['files']['reference_labels.json'] = _sha(raw/'reference_labels.json')
+        _json(raw/'acquisition.json', raw_report)
+
+    mrd_result = adapter.prepare_native_mrd(source, raw, mrd_dir)
+    mrd_before = _sha(mrd_dir/'acquisition.mrd')
+    output = tmp_path/'native-gre2d-recon'
+    result = reconstruct_native_gre2d(source, raw, mrd_dir, output)
+
+    assert result['status'] == 'reconstructed_offline_native_gre2d'
+    assert result['simulation'] == 'reused_verified_cache'
+    assert result['hardware'] == 'not_checked'
+    assert result['acquisition'] == 'not_authorized'
+    assert result['mrd_sha256'] == mrd_result['mrd']['sha256'] == mrd_before
+    assert result['image_shape'] == [128, 128]
+    assert result['lin_complete'] is True
+    if single_segment:
+        assert result['segment_counts'] == {'1': 128}
+        assert result['ima_counts'] == {'0': 128}
+    else:
+        assert result['segment_counts'] == {'0': 24, '1': 104}
+        assert result['ima_counts'] == {'0': 104, '1': 24}
+
+    image = np.load(output/'image_complex.npy', allow_pickle=False)
+    magnitude = np.load(output/'image_magnitude.npy', allow_pickle=False)
+    assert image.shape == magnitude.shape == (128, 128)
+    assert image.dtype.kind == 'c'
+    assert np.isfinite(image).all() and np.isfinite(magnitude).all()
+    assert magnitude.max() > 0
+    report = json.loads((output/'reconstruction.json').read_text())
+    assert report == result
+    assert {path.name for path in output.iterdir()} == {
+        'image_complex.npy', 'image_magnitude.npy', 'preview.png', 'reconstruction.json'
+    }
+    assert _sha(mrd_dir/'acquisition.mrd') == mrd_before
+
+
+def test_native_gre2d_mrpro_rejects_changed_label_sidecar(cached):
+    source, raw, mrd_dir, _, _, _ = cached
+    adapter.prepare_native_mrd(source, raw, mrd_dir)
+    path = mrd_dir/'reference_labels.json'
+    record = json.loads(path.read_text())
+    record['labels']['SEG'][0] = 1
+    _json(path, record)
+    output = mrd_dir.parent/'must-not-publish'
+    with pytest.raises(ImportRejected, match='label sidecar'):
+        reconstruct_native_gre2d(source, raw, mrd_dir, output)
+    assert not output.exists()

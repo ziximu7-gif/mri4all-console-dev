@@ -19,6 +19,7 @@ from services.ui import dicomexport
 from services.ui.viewerwidget import ViewerWidget
 from services.ui import taskviewer
 from common.constants import *
+from services.ui.native_offline_result import verify_native_gre2d_result
 import common.config as config
 
 log = logger.get_logger()
@@ -78,9 +79,6 @@ class StudyViewer(QDialog):
 
         self.exams = self.organize_scan_data_from_folders(Path(mri4all_paths.DATA_COMPLETE))
         self.exams += self.organize_scan_data_from_folders(Path(mri4all_paths.DATA_ARCHIVE))
-
-        if not self.exams:
-            return
 
         self.examTableWidget.setColumnHidden(0, True)
         self.examTableWidget.horizontalHeader().setStretchLastSection(True)
@@ -151,6 +149,15 @@ class StudyViewer(QDialog):
         self.cloneScanButton.setIcon(qta.icon("fa5s.clone"))
         self.cloneScanButton.setIconSize(QSize(20, 20))
 
+        self.openNativeResultButton = QPushButton("Open offline")
+        self.openNativeResultButton.setToolTip(
+            "Open a verified Native GRE 2D offline MRpro reconstruction"
+        )
+        self.openNativeResultButton.setIcon(qta.icon("fa5s.folder-open"))
+        self.openNativeResultButton.setIconSize(QSize(20, 20))
+        self.openNativeResultButton.clicked.connect(self.open_native_offline_result)
+        self.horizontalLayout_5.insertWidget(1, self.openNativeResultButton)
+
         loadToViewerMenu = QMenu()
         loadToViewerMenu.addAction("Viewer 1", self.loadtoviewer1_clicked)
         loadToViewerMenu.addAction("Viewer 2", self.loadtoviewer2_clicked)
@@ -170,6 +177,19 @@ class StudyViewer(QDialog):
         self.sendDicomsButton.setIcon(qta.icon("fa5s.paper-plane"))
         self.sendDicomsButton.setText(" Send")
         self.sendDicomsButton.setIconSize(QSize(20, 20))
+
+        if not self.exams:
+            for widget in (
+                self.selectAllPushButton,
+                self.selectNonePushButton,
+                self.definitionPushButton,
+                self.exportPushButton,
+                self.loadToViewerButton,
+                self.cloneScanButton,
+                self.dicomTargetComboBox,
+                self.sendDicomsButton,
+            ):
+                widget.setEnabled(False)
 
         self.setStyleSheet(
             """
@@ -213,12 +233,55 @@ class StudyViewer(QDialog):
 
         QTimer.singleShot(1, self.update_control_size)
 
+    def open_native_offline_result(self):
+        # Open a verified Native GRE 2D result without creating a ScanTask.
+        root = Path(mri4all_paths.DATA) / "native_offline"
+        initial = root if root.is_dir() else Path(mri4all_paths.DATA)
+        report_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open verified Native GRE 2D reconstruction",
+            str(initial),
+            "Native reconstruction report (reconstruction.json)",
+        )
+        if not report_path:
+            return
+
+        try:
+            result = verify_native_gre2d_result(report_path, mri4all_paths.DATA)
+            if not self.viewer.view_data(str(result.image_path), "image", None):
+                raise ValueError("Viewer could not load the verified magnitude image")
+
+            metadata = result.report["metadata"]
+            shape = result.report["image_shape"]
+            tooltip = (
+                "Offline KomaMRI CPU simulation; not patient geometry.\n"
+                f"Matrix: {shape[0]} x {shape[1]}\n"
+                f"TE: {metadata['te_s'] * 1000:.6g} ms; "
+                f"TR: {metadata['tr_s'] * 1000:.6g} ms\n"
+                f"Bundle ID: {result.report['bundle_id']}\n"
+                f"Execution SHA256: {result.report['execution_sha256']}\n"
+                f"MRD SHA256: {result.report['mrd_sha256']}\n"
+                f"{result.report.get('geometry_scope', 'Synthetic scanner frame only')}"
+            )
+            self.viewerLabel.setText("VIEWING - Native GRE 2D (offline)")
+            self.viewerLabel.setToolTip(tooltip)
+            self.viewer.widget.setToolTip(tooltip)
+        except Exception as exc:
+            log.exception("Unable to open Native offline reconstruction")
+            QMessageBox.warning(
+                self,
+                "Unable to open Native reconstruction",
+                str(exc),
+            )
+
     def update_control_size(self):
         table_width = self.examTableWidget.width()
         self.examTableWidget.horizontalHeader().resizeSection(1, int(table_width * 0.5))
         self.examTableWidget.horizontalHeader().resizeSection(2, int(table_width * 0.2))
 
     def get_selected_exam_index(self):
+        if not self.exams:
+            return -1
         index = self.examTableWidget.currentRow()
         if index < 0:
             return 0
@@ -227,6 +290,8 @@ class StudyViewer(QDialog):
     def trigger_load_scan(self):
         self.loadTimer.stop()
         self.viewer.view_data(self.load_scan_path, self.load_result_type, self.load_scan_task)
+        self.viewerLabel.setText("VIEWING")
+        self.viewerLabel.setToolTip("")
 
     def dicoms_send(self):
         # TODO: Add mechanism for sending DICOMs in background task
