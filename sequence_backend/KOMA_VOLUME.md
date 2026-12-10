@@ -64,3 +64,6 @@ calibration or an independent Bloch validation of slab selectivity.
 Local validation uses a source-only baseline and import-only metadata stub;
 real PyPulseq/ISMRMRD/MRpro and Julia/Koma dependencies must be verified in the
 pinned VM environment. Library/queue/UI integration is the next stage.
+
+
+See `docs/native-gre3d-volume.md` for the official PyPulseqPP GRE 3D profile.

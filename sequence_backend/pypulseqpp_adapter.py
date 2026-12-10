@@ -25,6 +25,83 @@ PROVIDER_VERSION = "0.0.58"
 ADAPTER_MARKER = "PHASE_4_5E3A2A_NATIVE_ADAPTER"
 
 
+# MRI4ALL preset metadata for the upstream GRE 3D generator. This module does
+# not design RF, gradients, ADC events or labels.
+NATIVE_GRE3D_SEQUENCE_NAME = "gre3D_sequence"
+NATIVE_GRE3D_PROFILE = "native_gre3d_volume_water_v1"
+NATIVE_GRE3D_LABEL_PROFILE = "native_gre3d_labels_v1"
+NATIVE_GRE3D_DEFAULTS = {
+    "fov_x": 0.044, "fov_y": 0.040, "fov_z": 0.036,
+    "n_x": 16, "n_y": 16, "n_z": 8,
+    "flip_angle_deg": 5.0, "te": 0.010, "tr": 0.030,
+    "readout_bandwidth_hz": 125000.0,
+    "ry": 1, "rz": 1, "caipi_shift": 0,
+    "partial_fourier_x": 1.0, "partial_fourier_y": 1.0, "partial_fourier_z": 1.0,
+    "n_dummy": 0, "excitation": "slab", "readout_oversampling": 1.0,
+    "n_acs_y": 0, "n_acs_z": 0,
+    "elliptical_sampling": False, "elliptical_acs": False,
+    "wave": "both", "wave_cycles": 8, "wave_amplitude": 0.0,
+}
+
+
+def _annotate_native_gre3d_volume(name, chain, values, sequences):
+    """Add only explicit MRI4ALL metadata to an upstream-generated sequence."""
+    if name != NATIVE_GRE3D_SEQUENCE_NAME:
+        return None
+    fixed = {
+        "ry": 1, "rz": 1, "caipi_shift": 0,
+        "partial_fourier_x": 1.0, "partial_fourier_y": 1.0, "partial_fourier_z": 1.0,
+        "n_dummy": 0, "excitation": "slab", "readout_oversampling": 1.0,
+        "n_acs_y": 0, "n_acs_z": 0,
+        "elliptical_sampling": False, "elliptical_acs": False, "wave_amplitude": 0.0,
+    }
+    if len(chain) != 1 or any(values.get(k) != v for k, v in fixed.items()):
+        return None
+    import numpy as np
+    from common.koma_preview import MAX_DURATION_S, SHARED_HALF_EXTENT_M
+    from .trajectory import VOLUME_GRID_PROFILE
+    nx, ny, nz = (int(values[k]) for k in ("n_x", "n_y", "n_z"))
+    fov = np.asarray([values["fov_x"], values["fov_y"], values["fov_z"]], dtype=float)
+    if (min(nx, ny, nz) < 2 or max(nx, ny, nz) > 64 or nx * ny * nz > 65536
+            or nx % 2 or not np.all(np.isfinite(fov)) or np.any(fov <= 0)
+            or np.any(2.0 * np.asarray(SHARED_HALF_EXTENT_M) > fov)):
+        return None
+    flip = math.radians(float(values["flip_angle_deg"]))
+    te, tr = float(values["te"]), float(values["tr"])
+    if not (0 < flip <= 0.12 and math.isfinite(te) and math.isfinite(tr) and 0 < te < tr):
+        return None
+    sequence = chain[0]
+    duration = float(sequences.duration(sequence))
+    if not (math.isfinite(duration) and 0 < duration <= MAX_DURATION_S):
+        return None
+    timing_ok, timing_errors = sequence.check_timing()
+    if not timing_ok or timing_errors:
+        raise ImportRejected("Official GRE 3D failed PyPulseqPP timing validation")
+    definitions = {
+        "EncodedMatrix": [nx, ny, nz], "ReconMatrix": [nx, ny, nz],
+        "EncodedFOV": fov.tolist(), "ReconFOV": fov.tolist(),
+        "ReadoutOversamplingFactor": 1.0, "TrajectoryType": "cartesian",
+        "MRI4ALLVolumeProfile": VOLUME_GRID_PROFILE,
+        "MRI4ALLNativeProfile": NATIVE_GRE3D_PROFILE,
+        "MRI4ALLReadoutCenterConvention": "symmetric_center",
+        "MRI4ALLVolumeLabelProfile": NATIVE_GRE3D_LABEL_PROFILE,
+    }
+    for key, value in definitions.items():
+        sequence.set_definition(key=key, value=value)
+    return {
+        "profile": NATIVE_GRE3D_PROFILE,
+        "status": "eligible_for_offline_volume_audit",
+        "provider_sequence": NATIVE_GRE3D_SEQUENCE_NAME,
+        "provider_version": PROVIDER_VERSION,
+        "encoded_matrix": [nx, ny, nz], "encoded_fov_m": fov.tolist(),
+        "readout_center_convention": "symmetric_center",
+        "label_profile": NATIVE_GRE3D_LABEL_PROFILE,
+        "readouts_expected": ny * nz, "duration_s": duration,
+        "queue_admission": "not_enabled", "simulation": "not_checked",
+        "reconstruction": "not_admitted", "hardware": "not_checked",
+    }
+
+
 def provider():
     import pypulseqpp as ppp
     expected = Path(md.distribution("pypulseqpp").locate_file("pypulseqpp/__init__.py")).resolve()
@@ -78,12 +155,18 @@ def describe(name):
             display_unit=display_unit, display_scale=display_scale,
             source="pypulseqpp_protocol_parameter",
         ))
+    if name == NATIVE_GRE3D_SEQUENCE_NAME:
+        for row in rows:
+            if row["id"] in NATIVE_GRE3D_DEFAULTS:
+                row["default"] = NATIVE_GRE3D_DEFAULTS[row["id"]]
+                row["source"] = "mri4all_native_gre3d_volume_profile_default"
     return {
         "schema_version": typed.SCHEMA_VERSION,
         "entry_kind": "pypulseqpp_native",
         "provider": "pypulseqpp",
         "provider_version": PROVIDER_VERSION,
         "sequence_name": name,
+        "default_profile": NATIVE_GRE3D_PROFILE if name == NATIVE_GRE3D_SEQUENCE_NAME else None,
         "return_annotation": str(inspect.signature(function).return_annotation),
         "parameters": rows,
     }
@@ -145,6 +228,7 @@ def generate(name, overrides, output_path):
     result = module(**values)
     ppp = provider()
     chain = _sequence_list(result, ppp)
+    volume_profile = _annotate_native_gre3d_volume(name, chain, values, sequences)
     with tempfile.TemporaryDirectory(prefix=".pypulseqpp-native-", dir=output_path.parent) as tmp:
         stage = Path(tmp)
         staged_primary = stage / output_path.name
@@ -184,6 +268,7 @@ def generate(name, overrides, output_path):
         "sequence_name": name,
         "parameter_values": values,
         "sequence_return_kind": "chain" if len(chain) > 1 else "single",
+        "volume_profile": volume_profile,
         "files": staged_files,
         "duration_s": duration,
         "status": "offline_candidate_only",

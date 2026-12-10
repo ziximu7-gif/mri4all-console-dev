@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import tempfile
 
@@ -95,27 +96,191 @@ def orthogonal_encoding_frame(grid):
     return axes
 
 
-def flat_gradient_during_rf(block, start, end):
-    """Get the constant gradient vector over the entire RF support.
+def _significant_digit_quantum(value, digits):
+    # Decimal quantum used by printf-style significant-digit formatting.
+    value = abs(float(value))
+    if not math.isfinite(value) or value == 0.0:
+        return 0.0
+    exponent = math.floor(math.log10(value))
+    return 10.0 ** (exponent - int(digits) + 1)
 
-    This profile intentionally rejects RF on ramps or arbitrary gradients;
-    it does not approximate their time-dependent excitation physics.
+
+def _pulseq_grad_endpoint_atol(gradient, endpoint, waveform_sample, fallback_scale):
+    # PyPulseqPP 0.0.58 writes arbitrary-gradient amplitude/first/last with
+    # C printf %g (six significant digits), and shape samples with %.9g.
+    # compress_shape() also quantises normalized samples on a 1e-7 grid.
+    # This bounds the independent text/shape representations of one original
+    # endpoint; it does not modify either value or accept arbitrary jumps.
+    strict_atol = max(1e-8, float(fallback_scale) * 1e-10)
+    try:
+        amplitude = float(gradient.amplitude)
+        endpoint = float(endpoint)
+        waveform_sample = float(waveform_sample)
+    except (AttributeError, TypeError, ValueError):
+        return strict_atol
+
+    if (not math.isfinite(amplitude) or amplitude == 0.0
+            or not math.isfinite(endpoint) or not math.isfinite(waveform_sample)):
+        return strict_atol
+
+    shape_sample = waveform_sample / amplitude
+    if not math.isfinite(shape_sample):
+        return strict_atol
+
+    endpoint_quantum = max(
+        _significant_digit_quantum(endpoint, 6),
+        _significant_digit_quantum(waveform_sample, 6),
+    )
+    amplitude_quantum = _significant_digit_quantum(amplitude, 6)
+    shape_quantum = _significant_digit_quantum(shape_sample, 9)
+
+    # The correction term in the Pulseq shape codec bounds reconstructed
+    # normalized samples to half its 1e-7 quantisation step.
+    shape_atol = 0.5e-7 + 0.5 * shape_quantum
+    waveform_atol = (
+        0.5 * amplitude_quantum * (abs(shape_sample) + shape_atol)
+        + abs(amplitude) * shape_atol
+    )
+    endpoint_atol = 0.5 * endpoint_quantum + waveform_atol
+    return max(strict_atol, endpoint_atol)
+
+
+def _extended_gradient_knots(gradient):
+    """Return a validated piecewise-linear GradEvent as local-time knots.
+
+    PyPulseq extended trapezoids use vertex times. Arbitrary sampled gradients
+    use sample-centre times plus explicit first/last boundary amplitudes. Both
+    are represented without resampling or changing the original event.
     """
+    waveform = np.asarray(gradient.waveform, dtype=float)
+    times = np.asarray(gradient.tt, dtype=float)
+    delay = float(gradient.delay)
+    duration = float(gradient.shape_dur)
+    first = float(gradient.first)
+    last = float(gradient.last)
+    require(waveform.ndim == times.ndim == 1 and waveform.shape == times.shape
+            and waveform.size >= 2, 'Invalid extended gradient waveform')
+    require(np.all(np.isfinite(waveform)) and np.all(np.isfinite(times))
+            and np.isfinite(delay) and np.isfinite(duration)
+            and np.isfinite(first) and np.isfinite(last)
+            and delay >= 0 and duration > 0,
+            'Non-finite extended gradient metadata')
+    require(times[0] >= -TIME_ATOL_S
+            and times[-1] <= duration + TIME_ATOL_S
+            and np.all(np.diff(times) > 0),
+            'Invalid extended gradient time knots')
+
+    scale = max(1.0, float(np.max(np.abs(waveform))), abs(first), abs(last))
+    first_atol = _pulseq_grad_endpoint_atol(
+        gradient, first, waveform[0], scale
+    )
+    last_atol = _pulseq_grad_endpoint_atol(
+        gradient, last, waveform[-1], scale
+    )
+    knot_times = times.copy()
+    knot_values = waveform.copy()
+
+    if knot_times[0] > TIME_ATOL_S:
+        knot_times = np.concatenate(([0.0], knot_times))
+        knot_values = np.concatenate(([first], knot_values))
+    else:
+        require(abs(float(knot_times[0])) <= TIME_ATOL_S
+                and abs(float(knot_values[0]) - first) <= first_atol,
+                'Extended gradient first boundary is inconsistent')
+
+    if duration - knot_times[-1] > TIME_ATOL_S:
+        knot_times = np.concatenate((knot_times, [duration]))
+        knot_values = np.concatenate((knot_values, [last]))
+    else:
+        require(abs(float(knot_times[-1]) - duration) <= TIME_ATOL_S
+                and abs(float(knot_values[-1]) - last) <= last_atol,
+                'Extended gradient last boundary is inconsistent')
+
+    require(np.all(np.diff(knot_times) > 0)
+            and np.all(np.isfinite(knot_values)),
+            'Invalid extended gradient boundary knots')
+    return delay, duration, knot_times, knot_values
+
+
+def validate_volume_gradient_event(gradient):
+    """Validate supported Pulseq gradient event structure without rewriting it.
+
+    PyPulseqPP's GRE 3D uses both trapezoids and piecewise-linear GradEvents:
+    the slab selection plus rephaser is concatenated into one GradEvent, and
+    the readout lobe may be an extended trapezoid. Koma receives these exact
+    serialized events. RF selection is separately required to lie on a
+    constant portion of its gradient by flat_gradient_during_rf().
+    """
+    kind = getattr(gradient, 'type', None)
+    if kind == 'trap':
+        values = np.asarray([
+            gradient.amplitude, gradient.delay, gradient.rise_time,
+            gradient.flat_time, gradient.fall_time,
+        ], dtype=float)
+        require(np.all(np.isfinite(values)) and np.all(values[1:] >= 0),
+                'Invalid trapezoid gradient event')
+        require(values[0] == 0 or values[2] > 0 and values[4] > 0,
+                'Nonzero trapezoid gradient requires positive ramps')
+        return
+    require(kind == 'grad', 'Unsupported Pulseq gradient event type')
+    _extended_gradient_knots(gradient)
+
+
+def flat_gradient_during_rf(block, start, end):
+    """Get the constant scanner-axis gradient vector over the entire RF support.
+
+    Trapezoids retain the original flat-top check. Extended/arbitrary GradEvents
+    are accepted only when their piecewise-linear waveform is constant over
+    the complete RF support. No gradient is approximated, resampled or changed.
+    """
+    require(np.isfinite(start) and np.isfinite(end) and 0 <= start < end,
+            'Invalid RF support interval')
     vector = np.zeros(3)
     for i, key in enumerate(('gx', 'gy', 'gz')):
-        g = getattr(block, key)
-        if g is None:
+        gradient = getattr(block, key)
+        if gradient is None:
             continue
-        require(g.type == 'trap', 'Only trapezoids are supported during RF')
-        values = np.asarray([g.amplitude, g.delay, g.rise_time, g.flat_time, g.fall_time], dtype=float)
-        require(np.all(np.isfinite(values)) and np.all(values[1:] >= 0), 'Invalid slice-select gradient')
-        amplitude, delay, rise, flat, fall = values
-        if amplitude == 0 or end <= delay + TIME_ATOL_S or start >= delay + rise + flat + fall - TIME_ATOL_S:
+        validate_volume_gradient_event(gradient)
+        kind = gradient.type
+        if kind == 'trap':
+            amplitude = float(gradient.amplitude)
+            delay = float(gradient.delay)
+            rise = float(gradient.rise_time)
+            flat = float(gradient.flat_time)
+            fall = float(gradient.fall_time)
+            if (amplitude == 0 or end <= delay + TIME_ATOL_S
+                    or start >= delay + rise + flat + fall - TIME_ATOL_S):
+                continue
+            require(start >= delay + rise - TIME_ATOL_S
+                    and end <= delay + rise + flat + TIME_ATOL_S,
+                    'RF is not entirely on a constant gradient flat top')
+            vector[i] = amplitude
             continue
-        require(start >= delay + rise - TIME_ATOL_S
-                and end <= delay + rise + flat + TIME_ATOL_S,
-                'RF is not entirely on a constant gradient flat top')
-        vector[i] = amplitude
+
+        delay, duration, knot_times, knot_values = _extended_gradient_knots(gradient)
+        gradient_end = delay + duration
+        if end <= delay + TIME_ATOL_S or start >= gradient_end - TIME_ATOL_S:
+            continue
+        require(start >= delay - TIME_ATOL_S
+                and end <= gradient_end + TIME_ATOL_S,
+                'RF support is only partially covered by extended gradient')
+
+        local_start = max(0.0, start - delay)
+        local_end = min(duration, end - delay)
+        interior = knot_times[
+            (knot_times > local_start + TIME_ATOL_S)
+            & (knot_times < local_end - TIME_ATOL_S)
+        ]
+        query = np.concatenate(([local_start], interior, [local_end]))
+        values = np.interp(query, knot_times, knot_values)
+        scale = max(1.0, float(np.max(np.abs(values))))
+        amplitude_atol = max(1e-8, scale * 1e-10)
+        require(float(np.max(values) - np.min(values)) <= amplitude_atol,
+                'RF is not entirely on a constant extended-gradient plateau')
+        plateau = float(np.mean(values))
+        if abs(plateau) > amplitude_atol:
+            vector[i] = plateau
+
     require(np.linalg.norm(vector) > 0, 'No slice-select gradient during RF')
     return vector
 

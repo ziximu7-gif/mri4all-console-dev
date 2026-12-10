@@ -41,18 +41,27 @@ def check_supported_adc_offsets(adc):
             'Non-finite ADC offsets')
 
 
-def load_adc_events(path, snapshot):
+def load_adc_events(path, snapshot, *, allow_native_volume=False):
     """Use the pinned official PyPulseq reader on the exact task execution."""
     data = read_bytes(path)
     digest = hashlib.sha256(data).hexdigest()
     require(digest == snapshot['execution_sha256'], 'Execution hash mismatch')
-    version, rasters = preflight(data)
-    require(version == (1, 5, 0), 'ADC event table requires fixed Pulseq 1.5.0')
-    pp = official_pypulseq()
+    version, rasters = preflight(data, allow_pypulseqpp_151=allow_native_volume)
+    if version == (1, 5, 1):
+        require(allow_native_volume, 'Pulseq 1.5.1 ADC parsing is not enabled for this profile')
+        from .soft_delay import provider as native_provider
+        pp = native_provider()
+    else:
+        require(version == (1, 5, 0), 'ADC event table requires Pulseq 1.5.0 or marked Native 1.5.1')
+        pp = official_pypulseq()
     seq = pp.Sequence(pp.Opts(**{RASTERS[k]: v for k, v in rasters.items()},
                                rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0),
                       use_block_cache=False)
     seq.read(str(path), detect_rf_use=False, remove_duplicates=False)
+    if version == (1, 5, 1):
+        from .trajectory import NATIVE_GRE3D_PROFILE
+        require(seq.definitions.get('MRI4ALLNativeProfile') == NATIVE_GRE3D_PROFILE,
+                'Pulseq 1.5.1 ADC parsing requires the marked Native GRE 3D profile')
     k, _, exc, ref, t = seq.calculate_kspace()
     ids, counts, dwell, freq, phase, rf_ids = [], [], [], [], [], []
     for i in seq.block_events:
@@ -111,8 +120,9 @@ def load_volume_context(path):
     path = Path(path)
     grid = audit_cartesian_volume_file(path)
     digest = grid['source_sha256']
-    events = load_adc_events(path, {'execution_sha256': digest})
-    timing, (k, exc, ref, t) = measure_gre(_read_sequence(path, template=False))
+    events = load_adc_events(path, {'execution_sha256': digest}, allow_native_volume=True)
+    timing, (k, exc, ref, t) = measure_gre(
+        _read_sequence(path, template=False, allow_native_volume=True))
     np.testing.assert_array_equal(k.T, events.trajectory_cycles_m)
     np.testing.assert_array_equal(t, events.sample_times_s)
     np.testing.assert_array_equal(exc, events.excitation_times_s)
@@ -131,6 +141,8 @@ def load_volume_context(path):
              encoded_fov_m=grid['encoded_fov_m'], recon_fov_m=grid['recon_fov_m'],
              center_sample=nx//2, center_line=ny//2, center_partition=nz//2,
              trajectory_type='cartesian', readout_oversampling_factor=1.,
+             readout_center_convention=grid.get('readout_center_convention', 'integer_center'),
+             native_profile=grid.get('native_profile'),
              te_s=timing['TE'], tr_s=timing['TR'])
     context = dict(execution_sha256=digest, validation=dict(metadata=m,
         volume_grid=grid, status='offline_volume_grid_only'))

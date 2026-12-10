@@ -76,19 +76,31 @@ def shifted_rf_offsets(frequency_hz, phase_rad, center_s, gradient_hz_m, normal,
     return f, phase
 
 
-def _read_sequence(path, *, template=False):
+def _read_sequence(path, *, template=False, allow_native_volume=False):
     from sequence_backend.soft_delay import template_header
     data = read_bytes(path)
+    native_volume_151 = False
     if template:
         opts = template_header(data)
+        pp = official_pypulseq()
     else:
-        version, rasters = preflight(data)
-        require(version == (1, 5, 0), 'Expected fixed Pulseq 1.5.0 execution')
+        version, rasters = preflight(data, allow_pypulseqpp_151=allow_native_volume)
         opts = {RASTERS[k]: v for k, v in rasters.items()}
-    pp = official_pypulseq()
+        if version == (1, 5, 1):
+            require(allow_native_volume, 'Pulseq 1.5.1 is not enabled for this reader')
+            from sequence_backend.soft_delay import provider as native_provider
+            pp = native_provider()
+            native_volume_151 = True
+        else:
+            require(version == (1, 5, 0), 'Expected fixed Pulseq 1.5.0 execution')
+            pp = official_pypulseq()
     seq = pp.Sequence(pp.Opts(**opts, rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0),
                       use_block_cache=False)
     seq.read(str(path), detect_rf_use=False, remove_duplicates=False)
+    if native_volume_151:
+        from sequence_backend.trajectory import NATIVE_GRE3D_PROFILE
+        require(seq.definitions.get('MRI4ALLNativeProfile') == NATIVE_GRE3D_PROFILE,
+                'Pulseq 1.5.1 is restricted to the marked Native GRE 3D profile')
     require(seq.check_timing()[0], 'Sequence timing check failed')
     return seq
 

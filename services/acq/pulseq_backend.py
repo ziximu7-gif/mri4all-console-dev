@@ -397,11 +397,13 @@ def audit_volume_preview(execution):
             and 0 < events.duration_s <= MAX_DURATION_S,
             'Volume CPU preview limit: axes <= 64, samples <= 65536, duration <= 60 s')
     frame = np.asarray(grid['logical_to_scanner'], dtype=float)
-    seq = _read_sequence(path, template=False)
+    seq = _read_sequence(path, template=False, allow_native_volume=True)
+    from sequence_backend.slice_geometry import validate_volume_gradient_event
     for i in seq.block_events:
         b = seq.get_block(i)
-        require(all(g is None or g.type == 'trap' for g in (b.gx, b.gy, b.gz)),
-                'Volume CPU preview requires trapezoid gradients')
+        for gradient in (b.gx, b.gy, b.gz):
+            if gradient is not None:
+                validate_volume_gradient_event(gradient)
     slab = _audit_rf_pairs(seq, grid, frame[:, 2], 0., frame, ny*nz)
     np.testing.assert_array_equal([r['rf_block_id'] for r in slab['excitations']], events.rf_block_ids)
     np.testing.assert_array_equal([r['adc_block_id'] for r in slab['excitations']], events.block_ids)
@@ -484,6 +486,8 @@ def acquire_volume(execution, raw_directory, *, stop_path=None, timeout_s=900, t
     require(raw.is_dir() and not raw.is_symlink() and not any(raw.iterdir()),
             'Volume raw directory must be existing, empty and regular')
     ctx, events, slab = audit_volume_preview(source)
+    require(ctx['validation']['volume_grid'].get('native_profile') is None,
+            'Native GRE 3D acquisition remains disabled until its ISMRMRD label mapping is verified')
     require(stop_path is None or not Path(stop_path).exists(), 'Koma acquisition cancelled')
     with tempfile.TemporaryDirectory(prefix='.koma-volume-', dir=raw.parent) as tmp:
         out = Path(tmp)/'rawdata'; out.mkdir()

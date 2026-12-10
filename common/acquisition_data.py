@@ -106,6 +106,13 @@ def volume_grid_context(snapshot):
     require(fov.shape == (3,) and fov.dtype.kind in 'iuf' and np.all(np.isfinite(fov)) and np.all(fov > 0)
             and np.array_equal(fov, m['recon_fov_m']) and np.array_equal(fov, g.get('encoded_fov_m'))
             and np.array_equal(fov, g.get('recon_fov_m')), 'Volume FOV mismatch')
+    from sequence_backend.trajectory import NATIVE_GRE3D_LABEL_PROFILE
+    center_convention = g.get('readout_center_convention', 'integer_center')
+    label_profile = g.get('label_profile')
+    require(center_convention in ('integer_center', 'symmetric_center')
+            and (label_profile is None or label_profile == NATIVE_GRE3D_LABEL_PROFILE)
+            and (label_profile is None or center_convention == 'symmetric_center'),
+            'Invalid Native volume centre/label convention')
     require(all(isinstance(x,(int,float)) and not isinstance(x,bool) and np.isfinite(x) and x > 0
                 for x in (m['te_s'], m['tr_s'], g.get('dwell_s'))) and m['te_s'] <= m['tr_s'],
             'Invalid volume timing')
@@ -133,7 +140,9 @@ def audit_volume_acquisition_grid(k_scanner, metadata, directions, labels, grid,
     np.testing.assert_array_equal(directions, grid['logical_to_scanner'])
     audit = audit_cartesian_volume_grid(counts=np.full(ny*nz,nx,dtype=int), labels=labels,
         k_scanner=k.reshape(-1,3), sample_times_s=np.asarray(sample_times_s).reshape(-1),
-        encoded_matrix=metadata['encoded_matrix'], encoded_fov_m=metadata['encoded_fov_m'], dwell_s=dwell_s)
+        encoded_matrix=metadata['encoded_matrix'], encoded_fov_m=metadata['encoded_fov_m'], dwell_s=dwell_s,
+        readout_center_convention=grid.get('readout_center_convention', 'integer_center'),
+        label_profile=grid.get('label_profile'))
     np.testing.assert_array_equal(audit['logical_to_scanner'], grid['logical_to_scanner'])
     np.testing.assert_array_equal(audit['readout_order'], grid['readout_order'])
     return audit

@@ -321,10 +321,14 @@ VOLUME_GRID_PROFILE = 'single_volume_cartesian_v1'
 VOLUME_PROFILE_DEFINITION = 'MRI4ALLVolumeProfile'
 VOLUME_GRID_ATOL = 2e-4  # dimensionless k * encoded FOV, for this new profile
 VOLUME_TIME_ATOL_S = 1e-9
+NATIVE_GRE3D_PROFILE = 'native_gre3d_volume_water_v1'
+NATIVE_GRE3D_LABEL_PROFILE = 'native_gre3d_labels_v1'
 
 
 def audit_cartesian_volume_grid(*, counts, labels, k_scanner, sample_times_s,
-                                encoded_matrix, encoded_fov_m, dwell_s):
+                                encoded_matrix, encoded_fov_m, dwell_s,
+                                readout_center_convention='integer_center',
+                                label_profile=None):
     """Audit one full 3D Cartesian grid, in chronological ADC order.
 
     This is a grid audit, NOT a GRE/RF/slab/hardware/queue authorization.
@@ -369,15 +373,28 @@ def audit_cartesian_volume_grid(*, counts, labels, k_scanner, sample_times_s,
          'explicit LIN and PAR labels required')
     lin = integers(labels['LIN'], (nread,), 0, ny - 1, 'LIN')
     par = integers(labels['PAR'], (nread,), 0, nz - 1, 'PAR')
-    for key, value in labels.items():
-        need(isinstance(key, str), 'invalid label name')
-        if key not in ('LIN', 'PAR'):
-            # bool flags are allowed only if all false. Do not silently drop
-            # a second slice, echo, repetition, segment or active ADC flag.
-            a = np.asarray(value)
-            need(a.shape == (nread,) and a.dtype.kind in 'biuf'
-                 and np.isfinite(a).all() and np.all(a == 0),
-                 'non-neutral or malformed label: ' + key)
+    need(readout_center_convention in ('integer_center', 'symmetric_center'),
+         'unsupported readout centre convention')
+    if label_profile is None:
+        for key, value in labels.items():
+            need(isinstance(key, str), 'invalid label name')
+            if key not in ('LIN', 'PAR'):
+                a = np.asarray(value)
+                need(a.shape == (nread,) and a.dtype.kind in 'biuf'
+                     and np.isfinite(a).all() and np.all(a == 0),
+                     'non-neutral or malformed label: ' + key)
+    elif label_profile == NATIVE_GRE3D_LABEL_PROFILE:
+        need(readout_center_convention == 'symmetric_center',
+             'Native GRE 3D labels require symmetric readout centre')
+        need(set(labels) == {'LIN', 'PAR', 'SEG', 'IMA', 'ONCE'},
+             'Native GRE 3D requires the exact LIN/PAR/SEG/IMA/ONCE label set')
+        for key, expected in (('SEG', 1), ('IMA', 0), ('ONCE', 0)):
+            a = np.asarray(labels[key])
+            need(a.shape == (nread,) and a.dtype.kind in 'iuf'
+                 and np.isfinite(a).all() and np.all(a == expected),
+                 'Native GRE 3D label has unexpected values: ' + key)
+    else:
+        need(False, 'unsupported Native volume label profile')
     flat = par * ny + lin
     order = np.argsort(flat, kind='stable')
     need(np.array_equal(flat[order], np.arange(nread, dtype=np.int64)),
@@ -414,7 +431,9 @@ def audit_cartesian_volume_grid(*, counts, labels, k_scanner, sample_times_s,
              'encoding frame must be proper signed orthogonal scanner axes')
         normalized = (kr @ frame) * fov
     need(np.isfinite(normalized).all(), 'nonfinite normalized trajectory')
-    expected_read = np.arange(nx, dtype=float) - nx//2
+    expected_read = (np.arange(nx, dtype=float) - (nx - 1) / 2.0
+                     if readout_center_convention == 'symmetric_center'
+                     else np.arange(nx, dtype=float) - nx//2)
     expected_phase = lin.astype(float) - ny//2
     expected_part = par.astype(float) - nz//2
     errors = [float(np.max(np.abs(normalized[:, :, 0] - expected_read[None, :]))),
@@ -428,7 +447,9 @@ def audit_cartesian_volume_grid(*, counts, labels, k_scanner, sample_times_s,
                 encoded_fov_m=fov.tolist(), logical_to_scanner=frame.tolist(),
                 kspace_center_indices=[nx//2, ny//2, nz//2],
                 readout_count=int(ns.size), samples=total, dwell_s=dwell,
-                max_error_normalized=errors, readout_order=order.tolist())
+                max_error_normalized=errors, readout_order=order.tolist(),
+                readout_center_convention=readout_center_convention,
+                label_profile=label_profile)
 
 
 def audit_cartesian_volume_file(path):
@@ -453,10 +474,23 @@ def audit_cartesian_volume_file(path):
     path = Path(path)
     need(path.is_file() and not path.is_symlink(), 'unsafe execution path')
     before = read_bytes(path)
-    seq = _read_sequence(path, template=False)
+    version, _ = preflight(before, allow_pypulseqpp_151=True)
+    seq = _read_sequence(path, template=False, allow_native_volume=True)
     definitions = seq.definitions
     need(definitions.get(VOLUME_PROFILE_DEFINITION) == VOLUME_GRID_PROFILE,
          'explicit single-volume profile required')
+    native_profile = definitions.get('MRI4ALLNativeProfile')
+    if native_profile is None:
+        need(version == (1, 5, 0), 'Unmarked Native Pulseq 1.5.1 volume is not enabled')
+        readout_center_convention, label_profile = 'integer_center', None
+    else:
+        need(native_profile == NATIVE_GRE3D_PROFILE and version == (1, 5, 1),
+             'Unsupported Native volume profile/version')
+        readout_center_convention = definitions.get('MRI4ALLReadoutCenterConvention')
+        label_profile = definitions.get('MRI4ALLVolumeLabelProfile')
+        need(readout_center_convention == 'symmetric_center'
+             and label_profile == NATIVE_GRE3D_LABEL_PROFILE,
+             'Native GRE 3D centre/label profile mismatch')
     need('MRI4ALLLocalizerProfile' not in definitions and
          'MRI4ALLFOVCenterScannerM' not in definitions,
          'grouped or positioned file not in the native volume grid profile')
@@ -497,7 +531,9 @@ def audit_cartesian_volume_file(path):
     result = audit_cartesian_volume_grid(counts=counts, labels=labels,
                     k_scanner=np.asarray(k_adc).T, sample_times_s=times,
                     encoded_matrix=definitions['EncodedMatrix'],
-                    encoded_fov_m=definitions['EncodedFOV'], dwell_s=dwells[0])
+                    encoded_fov_m=definitions['EncodedFOV'], dwell_s=dwells[0],
+                    readout_center_convention=readout_center_convention,
+                    label_profile=label_profile)
     # Require one excitation before each readout and no refocusing. This is
     # a limited GRE-shaped chronology check, not a full RF/slab audit.
     excitation = np.asarray(excitation, dtype=float)
@@ -509,5 +545,6 @@ def audit_cartesian_volume_file(path):
     need(read_bytes(path) == before, 'execution file changed during audit')
     result.update(source_sha256=hashlib.sha256(before).hexdigest(),
                   recon_matrix=list(result['encoded_matrix']),
-                  recon_fov_m=list(result['encoded_fov_m']))
+                  recon_fov_m=list(result['encoded_fov_m']),
+                  native_profile=native_profile)
     return result
