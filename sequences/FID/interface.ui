@@ -64,6 +64,39 @@
        </property>
       </widget>
      </item>
+     <item row="3" column="0">
+      <widget class="QLabel" name="label_larmor_frequency">
+       <property name="text">
+        <string>Larmor Frequency</string>
+       </property>
+      </widget>
+     </item>
+     <item row="3" column="1">
+      <widget class="QDoubleSpinBox" name="Larmor_frequency_SpinBox">
+       <property name="toolTip">
+        <string>Absolute scanner center frequency. Must be within the commissioned RF/LO range.</string>
+       </property>
+       <property name="decimals">
+        <number>6</number>
+       </property>
+       <property name="minimum">
+        <double>0.000001</double>
+       </property>
+       <property name="maximum">
+        <double>1000.000000</double>
+       </property>
+       <property name="singleStep">
+        <double>0.000001</double>
+       </property>
+      </widget>
+     </item>
+     <item row="3" column="2">
+      <widget class="QLabel" name="label_larmor_frequency_unit">
+       <property name="text">
+        <string>MHz</string>
+       </property>
+      </widget>
+     </item>
      <item row="4" column="0" colspan="3">
       <spacer name="verticalSpacer_2">
        <property name="orientation">

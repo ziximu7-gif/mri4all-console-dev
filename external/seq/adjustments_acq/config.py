@@ -1,4 +1,4 @@
-from sequences.common.util import reading_json_parameter
+from common.sequence_config import reading_json_parameter
 
 # Extracting configuration
 # TODO: This should be reworked

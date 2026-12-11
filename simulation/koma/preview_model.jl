@@ -41,8 +41,9 @@ function preview_phantom(sampling="lattice")
     return obj, phantom_name
 end
 
-function preview_system_and_parameters()
-    sys = Scanner(; limits=HardwareLimits(B0=1.5), receiver=UniformCoilSens())
+function preview_system_and_parameters(; B0=1.5)
+    isfinite(B0) && B0 > 0 || error("Scanner B0 must be finite and positive")
+    sys = Scanner(; limits=HardwareLimits(B0=B0), receiver=UniformCoilSens())
     params = Dict{String,Any}("gpu" => false, "precision" => "f64", "return_type" => "mat",
         "Nthreads" => Threads.nthreads(), "Δt" => 250e-6, "Δt_rf" => 1e-6,
         "preserve_samples" => (:gradients, :rf_center))

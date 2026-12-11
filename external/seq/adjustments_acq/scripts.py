@@ -789,7 +789,7 @@ def shim(instructions, shim):
     return instructions
 
 
-def recon_0d(rxd, rx_t, trs=1, larmor_freq=cfg.LARMOR_FREQ):
+def recon_0d(rxd, rx_t, trs=1, larmor_freq=None):
     """
     Reconstruct FFT data, pass data out to plotting or saving programs
 
@@ -802,6 +802,8 @@ def recon_0d(rxd, rx_t, trs=1, larmor_freq=cfg.LARMOR_FREQ):
     Returns:
         dict: Useful reconstructed data dictionary
     """
+    if larmor_freq is None:
+        larmor_freq = cfg.LARMOR_FREQ
     # Split echos for FFT
     rx_arr = np.reshape(rxd, (trs, -1)).T
     rx_fft = np.fft.fftshift(
@@ -830,7 +832,7 @@ def recon_0d(rxd, rx_t, trs=1, larmor_freq=cfg.LARMOR_FREQ):
     return out_dict
 
 
-def recon_1d(rxd, rx_t, trs=1, larmor_freq=cfg.LARMOR_FREQ):
+def recon_1d(rxd, rx_t, trs=1, larmor_freq=None):
     """
     Reconstruct 1D data, pass data out to plotting or saving programs
 
@@ -843,6 +845,8 @@ def recon_1d(rxd, rx_t, trs=1, larmor_freq=cfg.LARMOR_FREQ):
     Returns:
         dict: Useful reconstructed data dictionary
     """
+    if larmor_freq is None:
+        larmor_freq = cfg.LARMOR_FREQ
     # Split echos for FFT
     rx_arr = np.reshape(rxd, (trs, -1)).T
     rx_fft = np.fft.fftshift(
@@ -871,7 +875,7 @@ def recon_1d(rxd, rx_t, trs=1, larmor_freq=cfg.LARMOR_FREQ):
     return out_dict
 
 
-def recon_2d(rxd, trs, larmor_freq=cfg.LARMOR_FREQ):
+def recon_2d(rxd, trs, larmor_freq=None):
     """
     Reconstruct 2D data, pass data out to plotting or saving programs
 
@@ -883,6 +887,8 @@ def recon_2d(rxd, trs, larmor_freq=cfg.LARMOR_FREQ):
     Returns:
         dict: Useful reconstructed data dictionary
     """
+    if larmor_freq is None:
+        larmor_freq = cfg.LARMOR_FREQ
     rx_arr = np.reshape(rxd, (trs, -1))
     rx_fft = np.fft.fftshift(np.fft.fft2(np.fft.fftshift(rx_arr)))
     out_dict = {

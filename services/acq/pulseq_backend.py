@@ -37,6 +37,8 @@ KOMA_PHANTOM_MODEL = 'brain_phantom3D central slab ss=4,4,1 z_subspins=2'
 PHANTOM_SPACING_M = (2e-3, 2e-3, .25e-3)
 STRATIFIED_SEED = 20261204
 KOMA_STRATIFIED_PHANTOM_MODEL = KOMA_PHANTOM_MODEL + f' stratified seed={STRATIFIED_SEED}'
+PROTON_GAMMA_HZ_PER_T = 42.5774688e6
+DEFAULT_LEGACY_B0_T = 1.5
 
 
 def phantom_model_name(sampling):
@@ -78,15 +80,23 @@ def load_legacy_execution(path):
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     from sequence_backend.registry import inspect_file
     inspection = inspect_file(path)
+    timing_errors = inspection.get('timing_errors_first_50', [])
+    timing_details = '; '.join(
+        json.dumps(item, sort_keys=True, ensure_ascii=False)
+        if isinstance(item, dict) else str(item)
+        for item in timing_errors[:5]
+    )
     require(inspection['format_timing_ok'],
             'Legacy Pulseq format/timing validation failed: '
-            + '; '.join(inspection['timing_errors_first_50'][:5]))
+            + (timing_details or 'no timing details returned'))
     events = load_adc_events(path, {'execution_sha256': digest}, allow_unlabelled=True)
     require(events.rf_center_times_s is not None
             and len(events.rf_center_times_s) == len(events.rf_block_ids),
             'Legacy execution has no independently measured RF centre table')
     unknown = set(events.labels) - set(LEGACY_LABEL_NAMES)
     require(not unknown, 'Unsupported Pulseq Label names: ' + ', '.join(sorted(unknown)))
+    require(np.all(events.counts >= 2),
+            'Legacy Koma currently requires at least two samples per ADC event')
     require(np.all(events.counts == events.counts[0]),
             'Legacy MRI4ALL raw.npy requires equal ADC samples per readout')
     require(np.allclose(events.dwell_s, events.dwell_s[0], rtol=0, atol=1e-12),
@@ -94,6 +104,37 @@ def load_legacy_execution(path):
     require(hashlib.sha256(path.read_bytes()).hexdigest() == digest,
             'Legacy execution changed during parsing')
     return events
+
+
+def legacy_larmor_profile(path):
+    """Resolve the absolute scanner center frequency recorded in a Pulseq file.
+
+    MRI4ALL-generated FID files carry LARMOR_FREQUENCY_MHZ. Imported Legacy
+    files without that optional definition retain the historical 1.5 T Koma
+    preview default; this fallback is reported explicitly.
+    """
+    from sequence_backend.registry import inspect_file
+    definitions = inspect_file(Path(path)).get('definitions_as_parsed', {})
+    value = definitions.get('LARMOR_FREQUENCY_MHZ')
+    if value is None:
+        b0_tesla = DEFAULT_LEGACY_B0_T
+        frequency_mhz = PROTON_GAMMA_HZ_PER_T * b0_tesla / 1e6
+        source = 'legacy_default_1p5T'
+    else:
+        require(not isinstance(value, bool),
+                'LARMOR_FREQUENCY_MHZ must be numeric, not boolean')
+        try:
+            frequency_mhz = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ImportRejected('LARMOR_FREQUENCY_MHZ must be numeric') from exc
+        require(np.isfinite(frequency_mhz) and 0 < frequency_mhz <= 1000.0,
+                'LARMOR_FREQUENCY_MHZ must be finite and positive and within 0-1000 MHz')
+        b0_tesla = frequency_mhz * 1e6 / PROTON_GAMMA_HZ_PER_T
+        require(np.isfinite(b0_tesla) and b0_tesla > 0,
+                'Larmor frequency produces an invalid Koma B0 field')
+        source = 'pulseq_definition'
+    return dict(larmor_frequency_mhz=frequency_mhz, b0_tesla=b0_tesla,
+                frequency_source=source)
 
 
 def compare_legacy_interpreters(events, samples, adc, rf, labels, duration_s):
@@ -135,29 +176,53 @@ def compare_legacy_interpreters(events, samples, adc, rf, labels, duration_s):
     require(abs(float(duration_s) - events.duration_s) <= TIME_ATOL_S,
             'Legacy sequence duration mismatch')
     signal = samples[:, 4] + 1j * samples[:, 5]
-    require(np.all(np.isfinite(signal)) and np.max(np.abs(signal)) > 0,
-            'Koma returned an all-zero Legacy signal')
-    return dict(adc_time_max_error_s=float(np.max(np.abs(samples[:, 0] - events.sample_times_s))),
+    require(np.all(np.isfinite(signal)), 'Koma returned non-finite Legacy signal')
+    # An all-zero result is valid for a noise-only or no-excitation sequence;
+    # Koma does not synthesize receiver thermal noise. Report it rather than
+    # rejecting an otherwise valid acquisition.
+    signal_peak_abs = float(np.max(np.abs(signal)))
+    return dict(signal_nonzero=bool(signal_peak_abs > 0), signal_peak_abs=signal_peak_abs,
+                adc_time_max_error_s=float(np.max(np.abs(samples[:, 0] - events.sample_times_s))),
                 kspace_max_error_cycles_m=float(np.max(np.abs(samples[:, 1:4] - events.trajectory_cycles_m))),
                 rf_center_max_error_s=float(np.max(np.abs(rf[:, 1] - events.rf_center_times_s)))
                 if len(rf) else 0.0,
                 labels_checked=sorted(events.labels))
 
 
-def legacy_koma_acquisition_data(events, samples):
+def classify_legacy_encoding_kind(events, trajectory):
+    """Classify only clearly non-spatial acquisitions as non-imaging.
+
+    Labels such as AVG, REP and ECO describe acquisition organization, not a
+    spatial encoding grid. A FID carrying those labels is still non-imaging.
+    Any non-zero spatial counter or non-zero physical k-space remains
+    unclassified until a dedicated encoding profile validates it.
+    """
+    k = np.asarray(trajectory, dtype=float)
+    require(k.ndim == 2 and k.shape[1] == 3 and np.all(np.isfinite(k)),
+            'Invalid Legacy trajectory for encoding classification')
+    spatial_labels = ('LIN', 'PAR', 'SLC', 'SEG')
+    has_spatial_counter = any(
+        name in events.labels and np.any(np.asarray(events.labels[name]) != 0)
+        for name in spatial_labels
+    )
+    if not has_spatial_counter and float(np.max(np.abs(k))) <= K_ATOL_CYCLES_M:
+        return 'non_imaging'
+    return 'unclassified'
+
+
+def legacy_koma_acquisition_data(events, samples, *, b0_tesla=DEFAULT_LEGACY_B0_T):
     """Build the same logical RX0 data shape returned by the MaRCoS Client."""
     from common.acquisition_data import validate_event_alignment
     samples = np.asarray(samples, dtype=float)
     nread = len(events.block_ids)
     counts = np.asarray(events.counts, dtype=np.int64)
-    require(nread > 0 and np.all(counts == counts[0]),
-            'Legacy RX0 requires equal positive readout lengths')
+    require(nread > 0 and np.all(counts >= 2) and np.all(counts == counts[0]),
+            'Legacy RX0 requires equal readout lengths of at least two samples')
     nx = int(counts[0])
     signal = (samples[:, 4] + 1j * samples[:, 5]).reshape(nread, 1, nx)
     trajectory = samples[:, 1:4].reshape(nread, nx, 3)
     times = samples[:, 0].reshape(nread, nx)
-    encoding_kind = ('non_imaging' if not events.labels
-                     and np.max(np.abs(trajectory)) <= K_ATOL_CYCLES_M else 'unclassified')
+    encoding_kind = classify_legacy_encoding_kind(events, trajectory.reshape(-1, 3))
     acquisition = AcquisitionData(
         execution_sha256=events.execution_sha256,
         backend='koma',
@@ -172,11 +237,11 @@ def legacy_koma_acquisition_data(events, samples):
         phase_convention=PHASE_CONVENTION,
         trajectory_source='koma_simulated',
         system=AcquisitionSystem(
-            'KomaMRI', 'CPU Bloch simulation 0.15.0', 1.5,
-            int(round(42.5774688e6 * 1.5)),
+            'KomaMRI', 'CPU Bloch simulation 0.15.0', float(b0_tesla),
+            int(round(PROTON_GAMMA_HZ_PER_T * float(b0_tesla))),
             'synthetic scanner frame only; not patient geometry',
             'no measured clock; sequence elapsed seconds',
-            'KomaMRI Bloch, native ADC phase and verified ADC frequency compensation'),
+            f'KomaMRI Bloch at B0={float(b0_tesla):.9g} T, native ADC phase and verified ADC frequency compensation'),
         encoding_kind=encoding_kind,
     )
     validate_event_alignment(acquisition, events)
@@ -193,7 +258,10 @@ def acquire_legacy_execution(execution, raw_directory, other_directory, *,
     is inferred for an arbitrary imported sequence.
     """
     from common.rawdata import save_legacy_complex_raw
+    from common.koma_preview import available_cpu_count, MAX_PREVIEW_TIMEOUT_S
     validate_worker_options(timeout_s, threads)
+    require(threads <= available_cpu_count() and timeout_s <= MAX_PREVIEW_TIMEOUT_S,
+            'Legacy Koma request exceeds CPU preview limits')
     source = Path(execution).absolute()
     raw = Path(raw_directory).absolute()
     other = Path(other_directory).absolute()
@@ -207,6 +275,7 @@ def acquire_legacy_execution(execution, raw_directory, other_directory, *,
     require(not report_target.exists() and not report_target.is_symlink(),
             'Legacy Koma report directory already exists')
     events = load_legacy_execution(source)
+    larmor_profile = legacy_larmor_profile(source)
     require(stop_path is None or not Path(stop_path).exists(), 'Legacy Koma acquisition cancelled')
     raw_published = False
     try:
@@ -219,7 +288,8 @@ def acquire_legacy_execution(execution, raw_directory, other_directory, *,
             try:
                 info = run_koma(source, worker, events.execution_sha256,
                                 stop_path=stop_path, timeout_s=timeout_s,
-                                threads=threads, sampling='legacy')
+                                threads=threads, sampling='legacy',
+                                b0_tesla=larmor_profile['b0_tesla'])
             except Exception as exc:
                 try:
                     saved = preserve_worker_log(worker, other)
@@ -231,9 +301,14 @@ def acquire_legacy_execution(execution, raw_directory, other_directory, *,
             samples = np.loadtxt(worker / 'adc_samples.tsv', ndmin=2)
             adc = np.loadtxt(worker / 'adc_events.tsv', ndmin=2)
             rf = np.loadtxt(worker / 'rf_centers.tsv', ndmin=2)
+            if rf.size == 0:
+                # Julia writes a valid empty 0x2 table for sequences without RF
+                # events; NumPy represents an empty text file as shape (0, 1).
+                rf = np.empty((0, 2), dtype=float)
             labels = np.loadtxt(worker / 'adc_labels.tsv', ndmin=2)
             errors = compare_legacy_interpreters(events, samples, adc, rf, labels, info['duration_s'])
-            acquisition = legacy_koma_acquisition_data(events, samples)
+            acquisition = legacy_koma_acquisition_data(
+                events, samples, b0_tesla=larmor_profile['b0_tesla'])
             phantom = summarize_phantom(
                 np.loadtxt(worker / 'phantom_spins.tsv', ndmin=2), info['spins'], sampling='lattice')
             label_arrays = {f'label_{key}': np.asarray(value, dtype=np.int64)
@@ -263,6 +338,7 @@ def acquire_legacy_execution(execution, raw_directory, other_directory, *,
                 pulseq_version='.'.join(map(str, version)),
                 julia_version='1.13.4', koma_version='0.15.0',
                 encoding_kind=acquisition.encoding_kind,
+                scanner=larmor_profile,
                 raw=raw_metadata,
                 acquisition_data=dict(
                     logical_shape=list(acquisition.signal.shape),
@@ -465,7 +541,8 @@ def preserve_worker_log(output, task_directory):
     return Path(shutil.copy2(log, destination / 'koma.log'))
 
 
-def run_koma(source, output, expected_hash, *, stop_path=None, timeout_s=900, threads=2, sampling='lattice'):
+def run_koma(source, output, expected_hash, *, stop_path=None, timeout_s=900, threads=2,
+              sampling='lattice', b0_tesla=None):
     """Invoke the pinned Julia project. Cancellation never falls back to hardware."""
     validate_worker_options(timeout_s, threads)
     model_name = phantom_model_name(sampling)
@@ -475,6 +552,11 @@ def run_koma(source, output, expected_hash, *, stop_path=None, timeout_s=900, th
     command = [launcher, '+1.13.4', '--startup-file=no', f'--threads={threads}',
                f'--project={project}', str(project / 'acquire.jl'),
                str(source), str(output), expected_hash, sampling]
+    if b0_tesla is not None:
+        require(sampling == 'legacy', 'Explicit B0 is only supported by the Legacy Koma adapter')
+        require(np.isfinite(b0_tesla) and float(b0_tesla) > 0,
+                'Koma B0 must be finite and positive')
+        command.append(f'{float(b0_tesla):.12g}')
     env = dict(os.environ, JULIA_PKG_OFFLINE='true')
     require(stop_path is None or not Path(stop_path).exists(), 'Koma acquisition cancelled')
     with (output / 'koma.log').open('w', encoding='utf-8') as log:
@@ -504,7 +586,8 @@ def run_koma(source, output, expected_hash, *, stop_path=None, timeout_s=900, th
             and int(info[2]) == threads,
             'Koma execution or phantom provenance mismatch')
     return dict(execution_sha256=info[0], spins=int(info[1]), threads=int(info[2]),
-                duration_s=float(info[3]), phantom=info[4])
+                duration_s=float(info[3]), phantom=info[4],
+                b0_tesla=(float(b0_tesla) if b0_tesla is not None else DEFAULT_LEGACY_B0_T))
 
 
 def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900, threads=2,

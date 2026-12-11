@@ -3,11 +3,14 @@ using KomaMRI
 using DelimitedFiles
 using SHA
 
-length(ARGS) in (3, 4) || error("Usage: acquire.jl execution.seq output_directory expected_sha256 [lattice|stratified|shared_water|volume_water|legacy]")
+length(ARGS) in (3, 4, 5) || error("Usage: acquire.jl execution.seq output_directory expected_sha256 [sampling] [legacy_b0_tesla]")
 VERSION == v"1.13.4" || error("Expected Julia 1.13.4")
 pkgversion(KomaMRI) == v"0.15.0" || error("Expected KomaMRI 0.15.0")
 source, output, expected_hash = ARGS[1:3]
-sampling = length(ARGS) == 4 ? ARGS[4] : "lattice"
+sampling = length(ARGS) >= 4 ? ARGS[4] : "lattice"
+b0_tesla = length(ARGS) == 5 ? parse(Float64, ARGS[5]) : 1.5
+isfinite(b0_tesla) && b0_tesla > 0 || error("Invalid scanner B0")
+length(ARGS) == 5 && sampling != "legacy" && error("Explicit B0 is only supported for Legacy Pulseq")
 bytes2hex(sha256(read(source))) == expected_hash || error("Execution SHA256 mismatch")
 # Existing Native/preview profiles retain Pulseq signature verification. The
 # Legacy path is bound to the exact caller-provided SHA256 before and after
@@ -23,6 +26,8 @@ active_rf = [b for b in eachindex(seq.DUR) if is_RF_on(seq.RF[1, b])]
 # Use the actual events, not reconstructed timing from sequence definitions.
 labels = get_labels(seq)
 length(active_adc) > 0 || error("Pulseq execution contains no ADC events")
+all(seq.ADC[b].N >= 2 for b in active_adc) ||
+    error("Legacy Koma requires at least two samples per ADC event")
 label_names = (:LIN, :PAR, :SLC, :SEG, :REP, :AVG, :SET, :ECO, :PHS,
     :NAV, :REV, :SMS, :REF, :IMA, :NOISE, :PMC, :NOR, :ACS, :LAST, :FIRST, :HP)
 label_value(label, name) = hasproperty(label, name) ? Float64(getproperty(label, name)) : 0.0
@@ -51,7 +56,7 @@ end
 # Keep the actual initial spin distribution for image-quality diagnosis.
 writedlm(joinpath(output, "phantom_spins.tsv"),
     hcat(obj.x, obj.y, obj.z, obj.ρ, obj.T1, obj.T2, obj.T2s, obj.Δw), '\t')
-sys, params = preview_system_and_parameters()
+sys, params = preview_system_and_parameters(B0=b0_tesla)
 include(joinpath(@__DIR__, "adc_receiver.jl"))
 signal = vec(simulate(obj, seq, sys; sim_params=params, verbose=true))
 complete_adc_frequency_offset!(signal, seq)
