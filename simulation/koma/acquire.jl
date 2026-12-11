@@ -3,13 +3,16 @@ using KomaMRI
 using DelimitedFiles
 using SHA
 
-length(ARGS) in (3, 4) || error("Usage: acquire.jl execution.seq output_directory expected_sha256 [lattice|stratified|shared_water|volume_water]")
+length(ARGS) in (3, 4) || error("Usage: acquire.jl execution.seq output_directory expected_sha256 [lattice|stratified|shared_water|volume_water|legacy]")
 VERSION == v"1.13.4" || error("Expected Julia 1.13.4")
 pkgversion(KomaMRI) == v"0.15.0" || error("Expected KomaMRI 0.15.0")
 source, output, expected_hash = ARGS[1:3]
 sampling = length(ARGS) == 4 ? ARGS[4] : "lattice"
 bytes2hex(sha256(read(source))) == expected_hash || error("Execution SHA256 mismatch")
-seq = read_seq(source; verify_signature=true)
+# Existing Native/preview profiles retain Pulseq signature verification. The
+# Legacy path is bound to the exact caller-provided SHA256 before and after
+# simulation, so unsigned but otherwise supported external Pulseq is allowed.
+seq = read_seq(source; verify_signature=(sampling != "legacy"))
 _, k = get_kspace(seq)  # physical scanner XYZ, cycles/m
 sampling_times = get_adc_sampling_times(seq)
 starts = get_block_start_times(seq)
@@ -19,16 +22,28 @@ size(seq.RF, 1) == 1 || error("Only single RF transmit channel supported")
 active_rf = [b for b in eachindex(seq.DUR) if is_RF_on(seq.RF[1, b])]
 # Use the actual events, not reconstructed timing from sequence definitions.
 labels = get_labels(seq)
+length(active_adc) > 0 || error("Pulseq execution contains no ADC events")
+label_names = (:LIN, :PAR, :SLC, :SEG, :REP, :AVG, :SET, :ECO, :PHS,
+    :NAV, :REV, :SMS, :REF, :IMA, :NOISE, :PMC, :NOR, :ACS, :LAST, :FIRST, :HP)
+label_value(label, name) = hasproperty(label, name) ? Float64(getproperty(label, name)) : 0.0
 adc_rows = reduce(vcat, [reshape(Float64[b, seq.ADC[b].N,
-    seq.ADC[b].T / (seq.ADC[b].N - 1), seq.ADC[b].Δf, seq.ADC[b].ϕ, labels[b].LIN], 1, 6)
+    seq.ADC[b].T / (seq.ADC[b].N - 1), seq.ADC[b].Δf, seq.ADC[b].ϕ,
+    label_value(labels[b], :LIN)], 1, 6) for b in active_adc])
+rf_rows = isempty(active_rf) ? zeros(Float64, 0, 2) :
+    reduce(vcat, [reshape(Float64[b, starts[b] + seq.RF[1, b].delay + seq.RF[1, b].center], 1, 2)
+        for b in active_rf])
+adc_label_rows = reduce(vcat, [reshape(vcat(Float64[b],
+    [label_value(labels[b], name) for name in label_names]), 1, length(label_names) + 1)
     for b in active_adc])
-rf_rows = reduce(vcat, [reshape(Float64[b, starts[b] + seq.RF[1, b].delay + seq.RF[1, b].center], 1, 2)
-    for b in active_rf])
 # Share the exact same physics model with benchmark.jl.
 include(joinpath(@__DIR__, "preview_model.jl"))
 if sampling in ("shared_water", "volume_water")
     include(joinpath(@__DIR__, "shared_phantom.jl"))
     obj, phantom_name = shared_phantom(), SHARED_PHANTOM_NAME
+elseif sampling == "legacy"
+    # The first generic Legacy adapter uses the pinned lattice brain phantom;
+    # this is a simulation model, not patient geometry or a hardware calibration.
+    obj, phantom_name = preview_phantom("lattice")
 else
     obj, phantom_name = preview_phantom(sampling)
 end
@@ -46,7 +61,9 @@ all(isfinite, signal) && all(isfinite, k) && all(isfinite, sampling_times) || er
 bytes2hex(sha256(read(source))) == expected_hash || error("Execution changed during simulation")
 writedlm(joinpath(output, "adc_samples.tsv"), hcat(sampling_times, k, real(signal), imag(signal)), '\t')
 writedlm(joinpath(output, "adc_events.tsv"), adc_rows, '\t')
-writedlm(joinpath(output, "adc_slices.tsv"), hcat(active_adc, [labels[b].SLC for b in active_adc]), '\t')
+writedlm(joinpath(output, "adc_slices.tsv"), hcat(active_adc,
+    [label_value(labels[b], :SLC) for b in active_adc]), '\t')
+writedlm(joinpath(output, "adc_labels.tsv"), adc_label_rows, '\t')
 # Keep old TSVs unchanged; the explicit volume mode additionally verifies PAR.
 if sampling == "volume_water"
     writedlm(joinpath(output, "adc_partitions.tsv"), hcat(active_adc, [labels[b].PAR for b in active_adc]), '\t')

@@ -27,7 +27,7 @@ from .registry import ImportRejected
 from .soft_delay import PHYSICAL_SLOTS as _PHYSICAL_SLOTS, _event_list
 from .native_soft_delay import library_differences as _library_differences, block_raster as _block_raster
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 _RETRYABLE_PARAMETER_STATUSES = {"probe_failed", "confirmation_failed"}
 
@@ -79,9 +79,53 @@ def _is_soft_delay_eligible(sequence, tables, block_id):
                for label in labels)
 
 
-def _probe_step(value, raster):
-    # A 20-raster step keeps the signal larger than block-duration quantisation.
-    return max(20.0 * raster, abs(float(value)) * 0.002, 1e-6)
+def _probe_step(value, raster, row=None):
+    """Choose a perturbation in the parameter's canonical unit."""
+    row = row or {}
+    kind = row.get("type", "number")
+    unit = row.get("unit", "s")
+    lower = row.get("min")
+    upper = row.get("max")
+    span = None if lower is None or upper is None else float(upper) - float(lower)
+
+    if kind == "integer":
+        scale = max(abs(float(value)) * 0.002,
+                    0.0 if span is None else span * 0.002,
+                    1.0)
+        return max(1, int(math.ceil(scale)))
+    if unit == "s":
+        return max(20.0 * raster, abs(float(value)) * 0.002, 1e-6)
+    return max(abs(float(value)) * 0.002,
+               0.0 if span is None else span * 0.002,
+               1e-3)
+
+
+def _probe_delta(value, row, raster):
+    """Choose a two-step perturbation without leaving declared bounds."""
+    step = _probe_step(value, raster, row)
+    integer = row.get("type") == "integer"
+    lower = row.get("min")
+    upper = row.get("max")
+    lower_room = math.inf if lower is None else float(value) - float(lower)
+    upper_room = math.inf if upper is None else float(upper) - float(value)
+
+    if upper_room >= 2.0 * step or math.isinf(upper_room):
+        return int(step) if integer else float(step)
+    if lower_room >= 2.0 * step or math.isinf(lower_room):
+        return -int(step) if integer else -float(step)
+
+    positive = upper_room >= lower_room
+    room = upper_room if positive else lower_room
+    if not math.isfinite(room) or room <= 0:
+        return None
+
+    if integer:
+        bounded = min(int(step), int(math.floor(room / 2.0)))
+    else:
+        bounded = min(float(step), room * 0.49)
+    if bounded <= 0:
+        return None
+    return bounded if positive else -bounded
 
 
 def _linear_mapping(value, step, durations, raster):
@@ -89,7 +133,7 @@ def _linear_mapping(value, step, durations, raster):
     slope1 = (d1 - d0) / step
     slope2 = (d2 - d1) / step
     scale = max(abs(slope1), abs(slope2), 1e-12)
-    tolerance = max(0.05 * scale, 2.0 * raster / step * scale)
+    tolerance = max(0.05 * scale, 2.0 * raster / abs(step) * scale)
     if not (math.isfinite(slope1) and math.isfinite(slope2)):
         return None
     if abs(slope1) <= 1e-12 or abs(slope2) <= 1e-12:
@@ -161,24 +205,65 @@ def _parameter_result(parameter, value, status, reason, **extra):
 
 
 def _probe_parameter(sequence_name, base_values, base_chain, base_tables,
-                    parameter, ppp, progress):
+                    parameter, ppp, progress, parameter_row=None):
+    """Probe one editable parameter and classify whether it can be a Soft Delay.
+
+    Numeric parameters are tested in their canonical units. Integer parameters
+    retain integer values. Boolean, string, Auto and discrete-choice parameters
+    are reported but are not treated as continuous Soft Delay candidates.
+    """
+    row = parameter_row or {
+        "id": parameter, "type": "number", "unit": "s",
+        "min": None, "max": None, "choices": [],
+    }
     value = base_values[parameter]
     if value is None:
         return _parameter_result(parameter, None, "auto_not_probeable",
                                  "Optional parameter defaults to Auto/None")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return _parameter_result(parameter, value, "not_numeric",
-                                 "Parameter is not numeric")
-    value = float(value)
-    if not math.isfinite(value) or value < 0:
+                                 "Parameter is not a numeric field")
+    if row.get("type", "number") not in {"number", "integer"}:
+        return _parameter_result(parameter, value, "not_numeric",
+                                 "Parameter is not a continuous numeric field")
+    if row.get("choices"):
+        return _parameter_result(parameter, value, "discrete_choices_not_probeable",
+                                 "Discrete choices cannot be represented by a continuous Soft Delay")
+
+    numeric_value = float(value)
+    if not math.isfinite(numeric_value):
         return _parameter_result(parameter, value, "invalid_default",
-                                 "Time parameter default is not finite and non-negative")
+                                 "Numeric parameter default is not finite")
 
     raster = min(_block_raster(sequence) for sequence in base_chain)
-    step = _probe_step(value, raster)
+    delta = _probe_delta(numeric_value, row, raster)
+    if delta is None:
+        return _parameter_result(
+            parameter, value, "no_safe_probe_step",
+            "No two-step perturbation fits inside the declared parameter range",
+        )
+
+    integer = row.get("type") == "integer"
+    if integer:
+        delta = int(delta)
+        first_value = int(value) + delta
+        second_value = int(value) + 2 * delta
+    else:
+        delta = float(delta)
+        first_value = numeric_value + delta
+        second_value = numeric_value + 2.0 * delta
+
+    unit = row.get("unit", "")
+    probe_meta = {"step": abs(float(delta)), "step_unit": unit}
+    if unit == "s":
+        probe_meta["step_s"] = abs(float(delta))
+
     first_values = dict(base_values)
-    first_values[parameter] = value + step
-    progress(f"{parameter}: screening at +{step * 1000:.6g} ms; generating one perturbed sequence")
+    first_values[parameter] = first_value
+    progress(
+        f"{parameter}: screening at {delta:+.6g} {unit or 'unit'}; "
+        "generating one perturbed sequence"
+    )
     started = time.perf_counter()
     try:
         first_chain = _generate_chain(sequence_name, first_values, ppp)
@@ -187,18 +272,22 @@ def _probe_parameter(sequence_name, base_values, base_chain, base_tables,
         return _parameter_result(
             parameter, value, "probe_failed",
             f"Screening generation failed: {type(exc).__name__}: {exc}",
-            step_s=step, elapsed_s=time.perf_counter() - started,
+            **probe_meta, elapsed_s=time.perf_counter() - started,
         )
 
     if len(first_chain) != len(base_chain):
-        return _parameter_result(parameter, value, "topology_changed",
-                                 "Sequence-chain length changed during screening",
-                                 step_s=step, elapsed_s=time.perf_counter() - started)
+        return _parameter_result(
+            parameter, value, "topology_changed",
+            "Sequence-chain length changed during screening",
+            **probe_meta, elapsed_s=time.perf_counter() - started,
+        )
     for left, right in zip(base_tables, first_tables):
         if _topology_changed(left, right):
-            return _parameter_result(parameter, value, "topology_changed",
-                                     "Block count changed during screening",
-                                     step_s=step, elapsed_s=time.perf_counter() - started)
+            return _parameter_result(
+                parameter, value, "topology_changed",
+                "Block count changed during screening",
+                **probe_meta, elapsed_s=time.perf_counter() - started,
+            )
 
     event_differences = _compare_event_libraries(
         base_chain, first_chain, base_tables, first_tables
@@ -207,7 +296,7 @@ def _probe_parameter(sequence_name, base_values, base_chain, base_tables,
         return _parameter_result(
             parameter, value, "generator_only",
             "Event libraries changed; parameter cannot be represented by delay durations alone",
-            step_s=step, event_library_differences=event_differences,
+            **probe_meta, event_library_differences=event_differences,
             elapsed_s=time.perf_counter() - started,
         )
 
@@ -215,10 +304,13 @@ def _probe_parameter(sequence_name, base_values, base_chain, base_tables,
     for base_snapshot, first_snapshot in zip(base_tables, first_tables):
         changed = _changed_duration_ids(base_snapshot, first_snapshot)
         if changed is None:
-            return _parameter_result(parameter, value, "topology_changed",
-                                     "Block-duration table shape changed",
-                                     step_s=step, elapsed_s=time.perf_counter() - started)
+            return _parameter_result(
+                parameter, value, "topology_changed",
+                "Block-duration table shape changed",
+                **probe_meta, elapsed_s=time.perf_counter() - started,
+            )
         changed_by_chain.append(changed)
+
     changed_pairs = [
         (chain_index, block_id)
         for chain_index, block_ids in enumerate(changed_by_chain)
@@ -228,26 +320,34 @@ def _probe_parameter(sequence_name, base_values, base_chain, base_tables,
         return _parameter_result(
             parameter, value, "no_delay_sensitivity",
             "No block duration changed at the screening perturbation",
-            step_s=step, changed_blocks=[], elapsed_s=time.perf_counter() - started,
+            **probe_meta, changed_blocks=[],
+            elapsed_s=time.perf_counter() - started,
         )
 
     ineligible = []
     for chain_index, block_id in changed_pairs:
-        if not _is_soft_delay_eligible(base_chain[chain_index], base_tables[chain_index], block_id):
-            ineligible.append({"chain_index": chain_index, "block_id": block_id})
-        elif not _is_soft_delay_eligible(first_chain[chain_index], first_tables[chain_index], block_id):
+        if not _is_soft_delay_eligible(
+            base_chain[chain_index], base_tables[chain_index], block_id
+        ) or not _is_soft_delay_eligible(
+            first_chain[chain_index], first_tables[chain_index], block_id
+        ):
             ineligible.append({"chain_index": chain_index, "block_id": block_id})
     if ineligible:
         return _parameter_result(
             parameter, value, "generator_only",
             "At least one changed-duration block contains a physical or unsupported extension event",
-            step_s=step, changed_blocks=[{"chain_index": c, "block_id": b} for c, b in changed_pairs],
-            ineligible_blocks=ineligible, elapsed_s=time.perf_counter() - started,
+            **probe_meta,
+            changed_blocks=[{"chain_index": c, "block_id": b} for c, b in changed_pairs],
+            ineligible_blocks=ineligible,
+            elapsed_s=time.perf_counter() - started,
         )
 
-    progress(f"{parameter}: {len(changed_pairs)} provisional delay-only block(s); confirming linearity")
+    progress(
+        f"{parameter}: {len(changed_pairs)} provisional delay-only block(s); "
+        "confirming linearity"
+    )
     second_values = dict(base_values)
-    second_values[parameter] = value + 2.0 * step
+    second_values[parameter] = second_value
     try:
         second_chain = _generate_chain(sequence_name, second_values, ppp)
         second_tables = _chain_snapshots(second_chain)
@@ -255,14 +355,17 @@ def _probe_parameter(sequence_name, base_values, base_chain, base_tables,
         return _parameter_result(
             parameter, value, "confirmation_failed",
             f"Confirmation generation failed: {type(exc).__name__}: {exc}",
-            step_s=step, changed_blocks=[{"chain_index": c, "block_id": b} for c, b in changed_pairs],
+            **probe_meta,
+            changed_blocks=[{"chain_index": c, "block_id": b} for c, b in changed_pairs],
             elapsed_s=time.perf_counter() - started,
         )
 
     if len(second_chain) != len(base_chain):
-        return _parameter_result(parameter, value, "topology_changed",
-                                 "Sequence-chain length changed during confirmation",
-                                 step_s=step, elapsed_s=time.perf_counter() - started)
+        return _parameter_result(
+            parameter, value, "topology_changed",
+            "Sequence-chain length changed during confirmation",
+            **probe_meta, elapsed_s=time.perf_counter() - started,
+        )
     event_differences = _compare_event_libraries(
         base_chain, second_chain, base_tables, second_tables
     )
@@ -270,55 +373,69 @@ def _probe_parameter(sequence_name, base_values, base_chain, base_tables,
         return _parameter_result(
             parameter, value, "generator_only",
             "Event libraries changed during confirmation",
-            step_s=step, event_library_differences=event_differences,
+            **probe_meta, event_library_differences=event_differences,
             elapsed_s=time.perf_counter() - started,
         )
 
     mappings = []
     changed_second_pairs = []
-    for chain_index, (base_snapshot, second_snapshot) in enumerate(zip(base_tables, second_tables)):
+    for chain_index, (base_snapshot, second_snapshot) in enumerate(
+        zip(base_tables, second_tables)
+    ):
         changed = _changed_duration_ids(base_snapshot, second_snapshot)
         if changed is None:
-            return _parameter_result(parameter, value, "topology_changed",
-                                     "Block-duration table shape changed during confirmation",
-                                     step_s=step, elapsed_s=time.perf_counter() - started)
+            return _parameter_result(
+                parameter, value, "topology_changed",
+                "Block-duration table shape changed during confirmation",
+                **probe_meta, elapsed_s=time.perf_counter() - started,
+            )
         changed_second_pairs.extend((chain_index, block_id) for block_id in changed)
+
     if set(changed_pairs) != set(changed_second_pairs):
         return _parameter_result(
             parameter, value, "nonlinear_or_conditional_mapping",
             "The set of duration-changing blocks differed between the two perturbations",
-            step_s=step,
+            **probe_meta,
             screening_blocks=[{"chain_index": c, "block_id": b} for c, b in changed_pairs],
             confirmation_blocks=[{"chain_index": c, "block_id": b} for c, b in changed_second_pairs],
             elapsed_s=time.perf_counter() - started,
         )
 
     for chain_index, block_id in changed_pairs:
-        if not _is_soft_delay_eligible(second_chain[chain_index], second_tables[chain_index], block_id):
+        if not _is_soft_delay_eligible(
+            second_chain[chain_index], second_tables[chain_index], block_id
+        ):
             return _parameter_result(
                 parameter, value, "generator_only",
                 "A changed-duration block was not delay-only during confirmation",
-                step_s=step, elapsed_s=time.perf_counter() - started,
+                **probe_meta, elapsed_s=time.perf_counter() - started,
             )
+
         d0 = float(base_tables[chain_index].block_durations[block_id - 1])
         d1 = float(first_tables[chain_index].block_durations[block_id - 1])
         d2 = float(second_tables[chain_index].block_durations[block_id - 1])
-        mapping = _linear_mapping(value, step, (d0, d1, d2),
-                                  _block_raster(base_chain[chain_index]))
+        mapping = _linear_mapping(
+            numeric_value, delta, (d0, d1, d2),
+            _block_raster(base_chain[chain_index]),
+        )
         if mapping is None:
             return _parameter_result(
                 parameter, value, "nonlinear_or_conditional_mapping",
                 f"Block {block_id} in chain member {chain_index} did not show an affine duration response",
-                step_s=step, elapsed_s=time.perf_counter() - started,
+                **probe_meta, elapsed_s=time.perf_counter() - started,
             )
         mappings.append({"chain_index": chain_index, "block_id": block_id, **mapping})
 
     return _parameter_result(
         parameter, value, "soft_delay_candidate",
         "Only label-compatible pure delay-block durations changed linearly at the tested values",
-        step_s=step, probe_values=[value, value + step, value + 2.0 * step],
+        **probe_meta,
+        probe_values=[value, first_value, second_value],
         changed_blocks=[{"chain_index": c, "block_id": b} for c, b in changed_pairs],
-        mappings=mappings, elapsed_s=time.perf_counter() - started,
+        mappings=mappings,
+        elapsed_s=time.perf_counter() - started,
+        probe_step=abs(float(delta)),
+        probe_step_unit=unit,
     )
 
 
@@ -344,29 +461,37 @@ def _apply_conflicts(parameter_results):
         if any((m["chain_index"], m["block_id"]) in conflicted
                for m in result.get("mappings", [])):
             result["status"] = "conflicting_parameter_mapping"
-            result["reason"] = "At least one delay block responds to more than one time parameter"
+            result["reason"] = "At least one delay block responds to more than one editable parameter"
     return conflicts
 
 
 def _sequence_done(record):
     if record.get("status") != "probe_complete":
         return False
+    expected = record.get("editable_parameter_count")
+    parameters = record.get("parameters", [])
+    if expected is None or len(parameters) != expected:
+        return False
     return not any(
         item.get("status") in _RETRYABLE_PARAMETER_STATUSES
-        for item in record.get("parameters", [])
+        for item in parameters
     )
 
 
 def probe_sequence(sequence_name, record=None, *, progress=None, checkpoint=None):
-    """Probe one sequence, checkpointing each completed time parameter."""
+    """Probe every editable parameter, checkpointing each completed analysis."""
     progress = progress or (lambda message: print(message, flush=True))
     checkpoint = checkpoint or (lambda _record: None)
     started = time.perf_counter()
     ppp = native.provider()
     schema = native.describe(sequence_name)
     values = typed.select_values(schema["parameters"], {})
-    time_parameters = [
+    editable_parameters = [
         row for row in schema["parameters"]
+        if row.get("editable", True) is True
+    ]
+    time_parameters = [
+        row for row in editable_parameters
         if row["unit"] == "s" and row["type"] == "number"
     ]
     record = record or {"sequence_name": sequence_name, "parameters": []}
@@ -377,6 +502,7 @@ def probe_sequence(sequence_name, record=None, *, progress=None, checkpoint=None
         "status": "running",
         "default_parameter_values": values,
         "time_parameter_count": len(time_parameters),
+        "editable_parameter_count": len(editable_parameters),
     })
 
     progress(f"{sequence_name}: generating baseline sequence")
@@ -384,32 +510,56 @@ def probe_sequence(sequence_name, record=None, *, progress=None, checkpoint=None
     base_tables = _chain_snapshots(base_chain)
     record["sequence_chain_length"] = len(base_chain)
     record["chain_members"] = _chain_metadata(base_chain, base_tables)
-    record["scope"] = "default neighbourhood only; no physical, reconstruction, simulation, or hardware approval"
+    record["scope"] = (
+        "all editable parameters are inspected; only continuous numeric "
+        "parameters can become Soft Delay candidates; no physical, "
+        "reconstruction, simulation, or hardware approval"
+    )
     checkpoint(record)
-    progress(f"{sequence_name}: baseline ready; chain={len(base_chain)}, blocks="
-             + str(sum(item["blocks"] for item in record["chain_members"])))
+    progress(
+        f"{sequence_name}: baseline ready; chain={len(base_chain)}, blocks="
+        + str(sum(item["blocks"] for item in record["chain_members"]))
+    )
 
-    existing = {item["parameter"]: item for item in record.get("parameters", [])}
-    for index, row in enumerate(time_parameters, start=1):
+    editable_ids = {row["id"] for row in editable_parameters}
+    existing = {
+        item["parameter"]: item
+        for item in record.get("parameters", [])
+        if item.get("parameter") in editable_ids
+    }
+    for index, row in enumerate(editable_parameters, start=1):
         parameter = row["id"]
         previous = existing.get(parameter)
         if previous is not None and previous.get("status") not in _RETRYABLE_PARAMETER_STATUSES:
-            progress(f"{sequence_name} [{index}/{len(time_parameters)}] {parameter}: reused checkpoint")
+            progress(
+                f"{sequence_name} [{index}/{len(editable_parameters)}] "
+                f"{parameter}: reused checkpoint"
+            )
             continue
-        progress(f"{sequence_name} [{index}/{len(time_parameters)}] {parameter}: starting")
+        progress(
+            f"{sequence_name} [{index}/{len(editable_parameters)}] "
+            f"{parameter}: starting"
+        )
         result = _probe_parameter(
             sequence_name, values, base_chain, base_tables, parameter, ppp,
-            lambda message: progress(f"{sequence_name} [{index}/{len(time_parameters)}] {message}"),
+            lambda message: progress(
+                f"{sequence_name} [{index}/{len(editable_parameters)}] {message}"
+            ),
+            parameter_row=row,
         )
         existing[parameter] = result
         record["parameters"] = list(existing.values())
         record["elapsed_s"] = time.perf_counter() - started
         checkpoint(record)
-        progress(f"{sequence_name} [{index}/{len(time_parameters)}] {parameter}: "
-                 f"{result['status']} ({len(result.get('mappings', []))} mapping(s))")
+        progress(
+            f"{sequence_name} [{index}/{len(editable_parameters)}] "
+            f"{parameter}: {result['status']} "
+            f"({len(result.get('mappings', []))} mapping(s))"
+        )
 
-    # Keep schema order even when resuming an interrupted sequence.
-    record["parameters"] = [existing[row["id"]] for row in time_parameters if row["id"] in existing]
+    record["parameters"] = [
+        existing[row["id"]] for row in editable_parameters if row["id"] in existing
+    ]
     record["conflicts"] = _apply_conflicts(record["parameters"])
     record["status"] = "probe_complete"
     record["elapsed_s"] = time.perf_counter() - started
@@ -448,7 +598,7 @@ def _markdown(report):
         f"- Completed sequences: {run['completed_sequences']}/{len(run['selected_sequences'])}",
         f"- Completed parameter probes: {run['completed_parameters']}",
         "",
-        "| Sequence | Parameter | Status | Candidate blocks | Step (ms) | Elapsed (s) |",
+        "| Sequence | Parameter | Status | Candidate blocks | Probe step | Elapsed (s) |",
         "|---|---|---|---:|---:|---:|",
     ]
     for sequence in report["sequences"]:
@@ -457,9 +607,13 @@ def _markdown(report):
             lines.append(f"| `{sequence['sequence_name']}` | — | `{sequence.get('status', 'running')}` | 0 | — | — |")
         for parameter in parameters:
             count = len(parameter.get("mappings", []))
-            step = parameter.get("step_s")
+            step = parameter.get("step")
+            step_unit = parameter.get("step_unit", "")
+            if step is None and parameter.get("step_s") is not None:
+                step = parameter["step_s"]
+                step_unit = step_unit or "s"
             elapsed = parameter.get("elapsed_s")
-            step_text = "—" if step is None else f"{step * 1000:.6g}"
+            step_text = "—" if step is None else f"{step:.6g} {step_unit}".strip()
             elapsed_text = "—" if elapsed is None else f"{elapsed:.3f}"
             lines.append(
                 f"| `{sequence['sequence_name']}` | `{parameter['parameter']}` | "
@@ -471,7 +625,7 @@ def _markdown(report):
         "- Event libraries are compared through PyPulseqPP SequenceLibraries snapshots; block durations are compared separately.",
         "- Only changed-duration blocks with no RF, gradient, ADC, or trigger and with labels only are considered candidates.",
         "- A candidate is local to the tested default neighbourhood. It is not proof of global linearity or physical TE/TR correctness.",
-        "- Parameters with Auto/None defaults are not probed.",
+        "- Every editable parameter is listed; continuous numeric parameters are perturbed, while Auto/None, boolean, string, and discrete-choice parameters are reported without a continuous Soft Delay probe.",
         "- Simulation, reconstruction, scanner limits, and hardware execution are not checked.",
         "",
     ])
@@ -519,8 +673,16 @@ def _load_resume(json_path, selected):
     if not json_path.is_file():
         raise ImportRejected("Cannot resume: checkpoint JSON does not exist")
     report = json.loads(json_path.read_text(encoding="utf-8"))
-    if report.get("schema_version") != _SCHEMA_VERSION:
+    version = report.get("schema_version")
+    if version not in {2, _SCHEMA_VERSION}:
         raise ImportRejected("Checkpoint schema version does not match this probe")
+    if version == 2:
+        # v2 only probed seconds-valued floats. Re-run its parameter probes so
+        # the upgraded report contains every editable parameter.
+        for sequence in report.get("sequences", []):
+            sequence["parameters"] = []
+            sequence.pop("editable_parameter_count", None)
+    report["schema_version"] = _SCHEMA_VERSION
     if report.get("provider_version") != native.PROVIDER_VERSION:
         raise ImportRejected("Checkpoint PyPulseqPP version does not match the installed provider")
     if report.get("run", {}).get("selected_sequences") != list(selected):

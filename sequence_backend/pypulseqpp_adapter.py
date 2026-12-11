@@ -66,6 +66,11 @@ def _annotate_native_gre3d_volume(name, chain, values, sequences):
             or nx % 2 or not np.all(np.isfinite(fov)) or np.any(fov <= 0)
             or np.any(2.0 * np.asarray(SHARED_HALF_EXTENT_M) > fov)):
         return None
+    # Optional native TE=None means minimum TE. The current MRI4ALL volume
+    # annotation requires an explicit measured TE, so leave this candidate
+    # unannotated rather than raising while trying to coerce None to float.
+    if values.get("te") is None:
+        return None
     flip = math.radians(float(values["flip_angle_deg"]))
     te, tr = float(values["te"]), float(values["tr"])
     if not (0 < flip <= 0.12 and math.isfinite(te) and math.isfinite(tr) and 0 < te < tr):

@@ -42,6 +42,7 @@ class AcquisitionData:
     phase_convention: str
     trajectory_source: str
     system: AcquisitionSystem
+    encoding_kind: str = 'cartesian'
 
 
 def audit_acquisition_grid(k_scanner, metadata, directions, labels, grid=None, *, prescribed_frame=None):
@@ -263,14 +264,42 @@ def validate_acquisition(a, snapshot, *, slice_index=0):
 def validate_event_alignment(a, events):
     """Match acquired readouts to the exact execution, not just their count.
 
-    This is not a measured-trajectory check: Koma compares its physical
-    trajectory independently; future devices must qualify their own source.
+    This data-contract check also accepts non-imaging Legacy acquisitions. It
+    does not infer a Cartesian grid or authorize ISMRMRD reconstruction.
     """
+    require(isinstance(a, AcquisitionData), 'Expected AcquisitionData')
     require(a.execution_sha256 == events.execution_sha256, 'ADC plan identity mismatch')
-    np.testing.assert_array_equal(a.adc_event_ids, events.block_ids)
-    np.testing.assert_array_equal(np.full(len(a.adc_event_ids), a.signal.shape[2]), events.counts)
+    require(a.encoding_kind in {'cartesian', 'non_imaging', 'unclassified'},
+            'Unknown acquisition encoding kind')
+    signal = np.asarray(a.signal)
+    nread = len(events.block_ids)
+    counts = np.asarray(events.counts)
+    require(signal.ndim == 3 and signal.shape[0] == nread
+            and signal.shape[1] >= 1 and signal.shape[1] <= 64
+            and counts.shape == (nread,) and np.all(counts > 0)
+            and np.all(counts == signal.shape[2]) and signal.dtype.kind == 'c'
+            and np.all(np.isfinite(signal)), 'Invalid acquired signal layout')
+    trajectory = np.asarray(a.trajectory, dtype=float)
+    times = np.asarray(a.sample_times_s, dtype=float)
+    dwell = np.asarray(a.dwell_s, dtype=float)
+    require(trajectory.shape == (nread, signal.shape[2], 3)
+            and np.all(np.isfinite(trajectory)), 'Invalid acquired trajectory shape')
+    require(times.shape == (nread, signal.shape[2]) and np.all(np.isfinite(times))
+            and np.all(np.diff(times.ravel()) > 0), 'Invalid acquired sample times')
+    require(dwell.shape == (nread,) and np.all(np.isfinite(dwell)) and np.all(dwell > 0),
+            'Invalid acquired dwell values')
+    ids = np.asarray(a.adc_event_ids)
+    require(ids.shape == (nread,) and ids.dtype.kind in 'iu'
+            and np.all(ids > 0) and np.all(ids[1:] > ids[:-1]),
+            'Invalid acquired ADC event IDs')
+    np.testing.assert_array_equal(ids, events.block_ids)
     require(set(a.labels) == set(events.labels), 'ADC label set mismatch')
     for key in events.labels:
-        np.testing.assert_array_equal(a.labels[key], events.labels[key], err_msg=f'ADC label mismatch: {key}')
-    np.testing.assert_allclose(a.dwell_s, events.dwell_s, atol=1e-9, rtol=0)
-    np.testing.assert_allclose(a.sample_times_s.ravel(), events.sample_times_s, atol=1e-9, rtol=0)
+        values = np.asarray(a.labels[key])
+        require(values.shape == (nread,) and values.dtype.kind in 'iu',
+                f'Invalid acquired ADC label: {key}')
+        np.testing.assert_array_equal(values, events.labels[key], err_msg=f'ADC label mismatch: {key}')
+    np.testing.assert_allclose(dwell, events.dwell_s, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(times.ravel(), events.sample_times_s, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(trajectory.reshape(-1, 3), events.trajectory_cycles_m,
+                               atol=1e-4, rtol=0, err_msg='ADC trajectory/event mismatch')

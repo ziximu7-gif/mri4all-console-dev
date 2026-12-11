@@ -29,6 +29,7 @@ class ADCEventTable:
     excitation_times_s: np.ndarray
     refocusing_times_s: np.ndarray
     duration_s: float
+    rf_center_times_s: np.ndarray | None = None
 
 
 def check_supported_adc_offsets(adc):
@@ -41,8 +42,13 @@ def check_supported_adc_offsets(adc):
             'Non-finite ADC offsets')
 
 
-def load_adc_events(path, snapshot, *, allow_native_volume=False):
-    """Use the pinned official PyPulseq reader on the exact task execution."""
+def load_adc_events(path, snapshot, *, allow_native_volume=False, allow_unlabelled=False):
+    """Read the exact execution's ADC plan.
+
+    Imaging profiles keep the historical LIN requirement. The explicit
+    ``allow_unlabelled`` path is for Legacy Pulseq diagnostics such as FID;
+    it does not infer a Cartesian encoding or authorize reconstruction.
+    """
     data = read_bytes(path)
     digest = hashlib.sha256(data).hexdigest()
     require(digest == snapshot['execution_sha256'], 'Execution hash mismatch')
@@ -52,7 +58,9 @@ def load_adc_events(path, snapshot, *, allow_native_volume=False):
         from .soft_delay import provider as native_provider
         pp = native_provider()
     else:
-        require(version == (1, 5, 0), 'ADC event table requires Pulseq 1.5.0 or marked Native 1.5.1')
+        supported = {(1, 5, 0)} | ({(1, 4, 1)} if allow_unlabelled else set())
+        require(version in supported,
+                'ADC event table requires Pulseq 1.5.0 or explicitly enabled Legacy 1.4.1')
         pp = official_pypulseq()
     seq = pp.Sequence(pp.Opts(**{RASTERS[k]: v for k, v in rasters.items()},
                                rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0),
@@ -67,6 +75,9 @@ def load_adc_events(path, snapshot, *, allow_native_volume=False):
     for i in seq.block_events:
         b = seq.get_block(i)
         if b.rf is not None:
+            if allow_unlabelled:
+                require(float(b.rf.freq_ppm) == float(b.rf.phase_ppm) == 0,
+                        'Legacy RX0 profile does not enable RF ppm offsets')
             rf_ids.append(int(i))
         if b.adc is not None:
             a = b.adc
@@ -90,7 +101,8 @@ def load_adc_events(path, snapshot, *, allow_native_volume=False):
                 and np.all(np.isfinite(a)) and np.all(a == np.floor(a)),
                 f'Invalid ADC label {name}')
         labels[name] = a.astype(np.int64)
-    require('LIN' in labels, 'Missing LIN label in execution')
+    if not allow_unlabelled:
+        require('LIN' in labels, 'Missing LIN label in execution')
     k, t = np.asarray(k, dtype=float).T, np.asarray(t, dtype=float)
     require(k.shape == (sum(counts), 3) and t.shape == (sum(counts),)
             and np.all(np.isfinite(k)) and np.all(np.isfinite(t))
@@ -98,12 +110,24 @@ def load_adc_events(path, snapshot, *, allow_native_volume=False):
     duration = float(sum(seq.block_durations.values()))
     require(np.isfinite(duration) and duration > 0 and t[0] >= 0
             and t[-1] <= duration + 1e-9, 'Invalid ADC duration')
+    # Record every RF centre, including refocusing/inversion pulses. The older
+    # excitation/refocusing arrays remain available to existing GRE profiles.
+    rf_centres = []
+    block_start = 0.0
+    for block_id in seq.block_events:
+        block = seq.get_block(block_id)
+        if block.rf is not None:
+            centre = pp.calc_rf_center(block.rf)[0]
+            rf_centres.append(block_start + float(block.rf.delay) + float(centre))
+        block_start += float(seq.block_durations[block_id])
+    require(len(rf_centres) == len(rf_ids), 'RF centre/event count mismatch')
     require(hashlib.sha256(read_bytes(path)).hexdigest() == digest,
             'Execution changed during ADC event parsing')
     return ADCEventTable(digest, np.asarray(ids, dtype=np.int64),
                          np.asarray(counts, dtype=np.int64), dwell, freq, phase,
                          labels, t, k, np.asarray(rf_ids, dtype=np.int64),
-                         np.asarray(exc, dtype=float), np.asarray(ref, dtype=float), duration)
+                         np.asarray(exc, dtype=float), np.asarray(ref, dtype=float), duration,
+                         np.asarray(rf_centres, dtype=float))
 
 
 def load_volume_context(path):

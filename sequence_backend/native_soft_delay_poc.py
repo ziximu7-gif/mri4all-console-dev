@@ -40,7 +40,7 @@ def load_probe_report(path):
         report = json.loads(payload.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ImportRejected(f"Cannot read R4 probe report: {exc}") from exc
-    require(isinstance(report, dict) and report.get("schema_version") == 2,
+    require(isinstance(report, dict) and report.get("schema_version") in {2, 3},
             "Unsupported R4 probe report schema")
     require(report.get("provider") == "pypulseqpp"
             and report.get("provider_version") == native.PROVIDER_VERSION,

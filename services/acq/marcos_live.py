@@ -115,22 +115,9 @@ def _write_record(path, data):
 
 
 def _save_rx0(path, signal, counts):
-    """Original MRI4ALL flat complex raw.npy, preserving readout order."""
-    path = Path(path)
-    arr = np.asarray(signal)
-    require(len(counts) > 0 and all(n == counts[0] and n > 0 for n in counts), 'Invalid RX0 layout')
-    require(arr.shape == (len(counts), 1, counts[0]) and arr.dtype.kind == 'c'
-            and np.all(np.isfinite(arr)), 'Invalid acquired RX0 data')
-    require(not path.exists() and not path.is_symlink(), 'Raw RX0 output already exists')
-    with tempfile.TemporaryDirectory(prefix='.rx0-', dir=path.parent) as tmp:
-        p = Path(tmp)/path.name
-        np.save(p, arr.reshape(-1), allow_pickle=False)
-        digest = bridge.sha(p.read_bytes())
-        p.replace(path)
-    return {'path': 'rawdata/'+path.name, 'sha256': digest, 'dtype': str(arr.dtype),
-            'flat_samples': int(arr.size), 'logical_shape': list(arr.shape),
-            'logical_axes': ['readout', 'channel', 'sample'], 'channel': 'rx0',
-            'format': 'legacy_experiment_complex_iq', 'demodulation_verified': False}
+    """Compatibility wrapper for MRI4ALL's shared flat complex raw.npy writer."""
+    from common.rawdata import save_legacy_complex_raw
+    return save_legacy_complex_raw(path, signal, counts)
 
 
 def _check_session(session, request):

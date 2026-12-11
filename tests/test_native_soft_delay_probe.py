@@ -223,3 +223,113 @@ def test_checkpoint_writes_json_and_markdown_atomically(tmp_path):
     assert markdown_path.is_file()
     assert 'Run status: `running`' in markdown_path.read_text()
     assert not list(tmp_path.glob("*.tmp"))
+
+
+
+def test_integer_parameter_probe_preserves_integer_values(monkeypatch):
+    base = FakeSequence([0.006, 0.020])
+    calls = []
+
+    def generate(_name, values, _ppp):
+        assert type(values["n_dummy"]) is int
+        calls.append(values["n_dummy"])
+        return [FakeSequence([
+            0.006 + values["n_dummy"] * 0.001,
+            0.020,
+        ])]
+
+    monkeypatch.setattr(probe, "_generate_chain", generate)
+    result = probe._probe_parameter(
+        "fake",
+        {"n_dummy": 0},
+        [base],
+        [base.libraries()],
+        "n_dummy",
+        object(),
+        lambda _message: None,
+        parameter_row={
+            "id": "n_dummy",
+            "type": "integer",
+            "unit": "",
+            "min": 0,
+            "max": 10,
+            "choices": [],
+        },
+    )
+
+    assert result["status"] == "soft_delay_candidate"
+    assert calls == [1, 2]
+    assert result["probe_values"] == [0, 1, 2]
+
+
+def test_parameter_probe_can_move_down_at_upper_bound(monkeypatch):
+    base = FakeSequence([0.006, 0.020])
+    calls = []
+
+    def generate(_name, values, _ppp):
+        calls.append(values["te"])
+        return [FakeSequence([0.006 + (0.01 - values["te"]), 0.020])]
+
+    monkeypatch.setattr(probe, "_generate_chain", generate)
+    result = probe._probe_parameter(
+        "fake",
+        {"te": 0.01},
+        [base],
+        [base.libraries()],
+        "te",
+        object(),
+        lambda _message: None,
+        parameter_row={
+            "id": "te",
+            "type": "number",
+            "unit": "s",
+            "min": 0.0,
+            "max": 0.01,
+            "choices": [],
+        },
+    )
+
+    assert result["status"] == "soft_delay_candidate"
+    assert calls[0] < 0.01
+    assert calls[1] < calls[0]
+
+
+def test_probe_sequence_inspects_every_editable_parameter(monkeypatch):
+    rows = [
+        {"id": "te", "unit": "s", "type": "number", "editable": True,
+         "min": 0.001, "max": 0.02, "choices": []},
+        {"id": "n_dummy", "unit": "", "type": "integer", "editable": True,
+         "min": 0, "max": 10, "choices": []},
+        {"id": "enabled", "unit": "", "type": "boolean", "editable": True,
+         "min": None, "max": None, "choices": []},
+        {"id": "internal", "unit": "", "type": "number", "editable": False,
+         "min": None, "max": None, "choices": []},
+    ]
+    values = {"te": 0.005, "n_dummy": 0, "enabled": True}
+    monkeypatch.setattr(probe.native, "provider", lambda: object())
+    monkeypatch.setattr(probe.native, "describe", lambda _name: {"parameters": rows})
+    monkeypatch.setattr(probe.typed, "select_values", lambda _rows, _overrides: values)
+
+    def generate(_name, parameters, _ppp):
+        return [FakeSequence([
+            0.006 + parameters["te"],
+            0.020 + parameters["n_dummy"] * 0.001,
+        ])]
+
+    monkeypatch.setattr(probe, "_generate_chain", generate)
+    result = probe.probe_sequence("fake_sequence")
+
+    assert [item["parameter"] for item in result["parameters"]] == [
+        "te", "n_dummy", "enabled"
+    ]
+    assert result["editable_parameter_count"] == 3
+    assert result["parameters"][0]["status"] == "soft_delay_candidate"
+    assert result["parameters"][1]["status"] == "soft_delay_candidate"
+    assert result["parameters"][2]["status"] == "not_numeric"
+
+
+def test_probe_delta_respects_integer_bounds():
+    row = {"type": "integer", "unit": "", "min": 0, "max": 10}
+    assert probe._probe_delta(0, row, 20e-6) == 1
+    assert probe._probe_delta(10, row, 20e-6) == -1
+    assert probe._probe_delta(0, {"type": "integer", "min": 0, "max": 1}, 20e-6) is None

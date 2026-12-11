@@ -27,7 +27,7 @@ from common.koma_preview import (check_koma_preview_profile as check_profile,
                                  summarize_shared_phantom, shared_normal_phase_bounds)
 from sequence_backend.slice_geometry import audit_slice_file
 from sequence_backend.adc_events import load_adc_events
-from sequence_backend.registry import ImportRejected
+from sequence_backend.registry import ImportRejected, preflight
 from sequence_backend.snapshot import read_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,6 +42,8 @@ KOMA_STRATIFIED_PHANTOM_MODEL = KOMA_PHANTOM_MODEL + f' stratified seed={STRATIF
 def phantom_model_name(sampling):
     if sampling in (SHARED_SAMPLING, 'volume_water'):
         return SHARED_PHANTOM_NAME
+    if sampling == 'legacy':
+        return KOMA_PHANTOM_MODEL
     require(sampling in ('lattice', 'stratified'), 'Unknown phantom sampling mode')
     return KOMA_PHANTOM_MODEL if sampling == 'lattice' else KOMA_STRATIFIED_PHANTOM_MODEL
 
@@ -54,6 +56,245 @@ def require(condition, message):
 def load_execution(path, snapshot):
     """Interpret the nominal ADC events; this does not authorize MRD publication."""
     return _execution_reference(load_adc_events(path, snapshot))
+
+
+
+
+LEGACY_LABEL_NAMES = (
+    'LIN', 'PAR', 'SLC', 'SEG', 'REP', 'AVG', 'SET', 'ECO', 'PHS', 'NAV',
+    'REV', 'SMS', 'REF', 'IMA', 'NOISE', 'PMC', 'NOR', 'ACS', 'LAST', 'FIRST', 'HP',
+)
+
+
+def load_legacy_execution(path):
+    """Parse a supported Legacy Pulseq file without assuming imaging Labels.
+
+    This is an offline simulation input gate only. It accepts Pulseq 1.4.1 and
+    1.5.0, retains the exact file hash, and does not authorize hardware or MRD.
+    """
+    path = Path(path).absolute()
+    require(path.is_file() and not path.is_symlink() and path.suffix.lower() == '.seq',
+            'Expected a regular Legacy Pulseq .seq file')
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    from sequence_backend.registry import inspect_file
+    inspection = inspect_file(path)
+    require(inspection['format_timing_ok'],
+            'Legacy Pulseq format/timing validation failed: '
+            + '; '.join(inspection['timing_errors_first_50'][:5]))
+    events = load_adc_events(path, {'execution_sha256': digest}, allow_unlabelled=True)
+    require(events.rf_center_times_s is not None
+            and len(events.rf_center_times_s) == len(events.rf_block_ids),
+            'Legacy execution has no independently measured RF centre table')
+    unknown = set(events.labels) - set(LEGACY_LABEL_NAMES)
+    require(not unknown, 'Unsupported Pulseq Label names: ' + ', '.join(sorted(unknown)))
+    require(np.all(events.counts == events.counts[0]),
+            'Legacy MRI4ALL raw.npy requires equal ADC samples per readout')
+    require(np.allclose(events.dwell_s, events.dwell_s[0], rtol=0, atol=1e-12),
+            'Legacy MRI4ALL RX0 profile requires one ADC dwell across readouts')
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == digest,
+            'Legacy execution changed during parsing')
+    return events
+
+
+def compare_legacy_interpreters(events, samples, adc, rf, labels, duration_s):
+    """Cross-check Koma output against the exact Legacy Pulseq event table."""
+    samples, adc, rf, labels = (np.asarray(x, dtype=float) for x in (samples, adc, rf, labels))
+    n_samples = int(np.sum(events.counts))
+    n_adc = len(events.block_ids)
+    require(samples.shape == (n_samples, 6) and np.all(np.isfinite(samples)),
+            'Invalid Legacy Koma ADC sample table')
+    require(adc.shape == (n_adc, 6) and np.all(np.isfinite(adc)),
+            'Invalid Legacy Koma ADC event table')
+    require(rf.shape == (len(events.rf_block_ids), 2) and np.all(np.isfinite(rf)),
+            'Invalid Legacy Koma RF centre table')
+    require(labels.shape == (n_adc, len(LEGACY_LABEL_NAMES) + 1) and np.all(np.isfinite(labels)),
+            'Invalid Legacy Koma Label table')
+    expected_adc = np.column_stack((events.block_ids, events.counts, events.dwell_s,
+                                    events.frequency_hz, events.phase_rad,
+                                    events.labels.get('LIN', np.zeros(n_adc, dtype=np.int64))))
+    np.testing.assert_array_equal(adc[:, :2], expected_adc[:, :2],
+                                  err_msg='Legacy ADC block/sample mismatch')
+    np.testing.assert_allclose(adc[:, 2:5], expected_adc[:, 2:5], rtol=0, atol=1e-9,
+                               err_msg='Legacy ADC dwell/frequency/phase mismatch')
+    if 'LIN' in events.labels:
+        np.testing.assert_array_equal(adc[:, 5], events.labels['LIN'], err_msg='Legacy LIN mismatch')
+    else:
+        np.testing.assert_array_equal(adc[:, 5], np.zeros(n_adc), err_msg='Unexpected Koma LIN values')
+    np.testing.assert_array_equal(rf[:, 0], events.rf_block_ids, err_msg='Legacy RF block mismatch')
+    np.testing.assert_allclose(rf[:, 1], events.rf_center_times_s, rtol=0, atol=TIME_ATOL_S,
+                               err_msg='Legacy RF centre mismatch')
+    np.testing.assert_array_equal(labels[:, 0], events.block_ids, err_msg='Legacy Label block mismatch')
+    for key, values in events.labels.items():
+        col = LEGACY_LABEL_NAMES.index(key) + 1
+        np.testing.assert_array_equal(labels[:, col], values, err_msg=f'Legacy {key} Label mismatch')
+    np.testing.assert_allclose(samples[:, 0], events.sample_times_s, rtol=0, atol=TIME_ATOL_S,
+                               err_msg='Legacy ADC sampling time mismatch')
+    np.testing.assert_allclose(samples[:, 1:4], events.trajectory_cycles_m,
+                               rtol=0, atol=K_ATOL_CYCLES_M,
+                               err_msg='Legacy physical trajectory mismatch')
+    require(abs(float(duration_s) - events.duration_s) <= TIME_ATOL_S,
+            'Legacy sequence duration mismatch')
+    signal = samples[:, 4] + 1j * samples[:, 5]
+    require(np.all(np.isfinite(signal)) and np.max(np.abs(signal)) > 0,
+            'Koma returned an all-zero Legacy signal')
+    return dict(adc_time_max_error_s=float(np.max(np.abs(samples[:, 0] - events.sample_times_s))),
+                kspace_max_error_cycles_m=float(np.max(np.abs(samples[:, 1:4] - events.trajectory_cycles_m))),
+                rf_center_max_error_s=float(np.max(np.abs(rf[:, 1] - events.rf_center_times_s)))
+                if len(rf) else 0.0,
+                labels_checked=sorted(events.labels))
+
+
+def legacy_koma_acquisition_data(events, samples):
+    """Build the same logical RX0 data shape returned by the MaRCoS Client."""
+    from common.acquisition_data import validate_event_alignment
+    samples = np.asarray(samples, dtype=float)
+    nread = len(events.block_ids)
+    counts = np.asarray(events.counts, dtype=np.int64)
+    require(nread > 0 and np.all(counts == counts[0]),
+            'Legacy RX0 requires equal positive readout lengths')
+    nx = int(counts[0])
+    signal = (samples[:, 4] + 1j * samples[:, 5]).reshape(nread, 1, nx)
+    trajectory = samples[:, 1:4].reshape(nread, nx, 3)
+    times = samples[:, 0].reshape(nread, nx)
+    encoding_kind = ('non_imaging' if not events.labels
+                     and np.max(np.abs(trajectory)) <= K_ATOL_CYCLES_M else 'unclassified')
+    acquisition = AcquisitionData(
+        execution_sha256=events.execution_sha256,
+        backend='koma',
+        signal=signal,
+        trajectory=trajectory,
+        sample_times_s=times,
+        adc_event_ids=np.asarray(events.block_ids, dtype=np.int64),
+        labels={key: np.asarray(value, dtype=np.int64) for key, value in events.labels.items()},
+        dwell_s=np.asarray(events.dwell_s, dtype=float),
+        logical_to_scanner=np.eye(3),
+        position_m=np.zeros(3),
+        phase_convention=PHASE_CONVENTION,
+        trajectory_source='koma_simulated',
+        system=AcquisitionSystem(
+            'KomaMRI', 'CPU Bloch simulation 0.15.0', 1.5,
+            int(round(42.5774688e6 * 1.5)),
+            'synthetic scanner frame only; not patient geometry',
+            'no measured clock; sequence elapsed seconds',
+            'KomaMRI Bloch, native ADC phase and verified ADC frequency compensation'),
+        encoding_kind=encoding_kind,
+    )
+    validate_event_alignment(acquisition, events)
+    return acquisition
+
+
+def acquire_legacy_execution(execution, raw_directory, other_directory, *,
+                             stop_path=None, timeout_s=900, threads=2):
+    """Simulate a Legacy .seq and publish MRI4ALL-compatible rawdata/raw.npy.
+
+    The RX0 logical shape is [readout, channel, sample], while raw.npy is the
+    same flat complex array written by the original MaRCoS Client path. Reports
+    and diagnostic event tables live under other/koma; no MRD or reconstruction
+    is inferred for an arbitrary imported sequence.
+    """
+    from common.rawdata import save_legacy_complex_raw
+    validate_worker_options(timeout_s, threads)
+    source = Path(execution).absolute()
+    raw = Path(raw_directory).absolute()
+    other = Path(other_directory).absolute()
+    require(raw.is_dir() and not raw.is_symlink() and not any(raw.iterdir()),
+            'Legacy rawdata directory must be existing, empty and regular')
+    require(other.is_dir() and not other.is_symlink(),
+            'Legacy other directory must be existing and regular')
+    require(raw.parent == other.parent,
+            'Legacy rawdata and other directories must belong to the same MRI4ALL task')
+    report_target = other / 'koma'
+    require(not report_target.exists() and not report_target.is_symlink(),
+            'Legacy Koma report directory already exists')
+    events = load_legacy_execution(source)
+    require(stop_path is None or not Path(stop_path).exists(), 'Legacy Koma acquisition cancelled')
+    raw_published = False
+    try:
+        with tempfile.TemporaryDirectory(prefix='.legacy-koma-', dir=other) as tmp:
+            tmp = Path(tmp)
+            worker = tmp / 'worker'
+            worker.mkdir()
+            report_dir = tmp / 'koma'
+            report_dir.mkdir()
+            try:
+                info = run_koma(source, worker, events.execution_sha256,
+                                stop_path=stop_path, timeout_s=timeout_s,
+                                threads=threads, sampling='legacy')
+            except Exception as exc:
+                try:
+                    saved = preserve_worker_log(worker, other)
+                    if saved is not None:
+                        exc.add_note(f'Koma worker log: {saved}')
+                except OSError as log_exc:
+                    exc.add_note(f'Could not retain Koma worker log: {log_exc}')
+                raise
+            samples = np.loadtxt(worker / 'adc_samples.tsv', ndmin=2)
+            adc = np.loadtxt(worker / 'adc_events.tsv', ndmin=2)
+            rf = np.loadtxt(worker / 'rf_centers.tsv', ndmin=2)
+            labels = np.loadtxt(worker / 'adc_labels.tsv', ndmin=2)
+            errors = compare_legacy_interpreters(events, samples, adc, rf, labels, info['duration_s'])
+            acquisition = legacy_koma_acquisition_data(events, samples)
+            phantom = summarize_phantom(
+                np.loadtxt(worker / 'phantom_spins.tsv', ndmin=2), info['spins'], sampling='lattice')
+            label_arrays = {f'label_{key}': np.asarray(value, dtype=np.int64)
+                            for key, value in acquisition.labels.items()}
+            np.savez_compressed(report_dir / 'acquisition_data.npz',
+                                trajectory=acquisition.trajectory,
+                                sample_times_s=acquisition.sample_times_s,
+                                adc_event_ids=acquisition.adc_event_ids,
+                                dwell_s=acquisition.dwell_s, **label_arrays)
+            keep = ('koma.log', 'koma_info.txt', 'adc_samples.tsv', 'adc_events.tsv',
+                    'adc_labels.tsv', 'adc_slices.tsv', 'rf_centers.tsv', 'phantom_spins.tsv')
+            for name in keep:
+                path = worker / name
+                if path.is_file():
+                    shutil.copy2(path, report_dir / name)
+            raw_metadata = save_legacy_complex_raw(
+                raw / 'raw.npy', acquisition.signal, tuple(map(int, events.counts)))
+            raw_published = True
+            raw_metadata.update(backend='koma', phase_convention=PHASE_CONVENTION,
+                                demodulation_verified=True)
+            version = preflight(source.read_bytes())[0]
+            report = dict(
+                schema_version=1,
+                status='simulated_raw_only',
+                backend='koma',
+                execution_sha256=events.execution_sha256,
+                pulseq_version='.'.join(map(str, version)),
+                julia_version='1.13.4', koma_version='0.15.0',
+                encoding_kind=acquisition.encoding_kind,
+                raw=raw_metadata,
+                acquisition_data=dict(
+                    logical_shape=list(acquisition.signal.shape),
+                    logical_axes=['readout', 'channel', 'sample'],
+                    channel_names=['rx0'],
+                    adc_event_ids=acquisition.adc_event_ids.tolist(),
+                    dwell_s=acquisition.dwell_s.tolist(),
+                    sample_times_units='seconds', trajectory_units='cycles/m, scanner XYZ',
+                    labels={key: value.tolist() for key, value in acquisition.labels.items()},
+                    phase_convention=acquisition.phase_convention,
+                    trajectory_source=acquisition.trajectory_source),
+                worker=info,
+                phantom=phantom,
+                runtime_request=dict(threads=threads, timeout_s=timeout_s, phantom_sampling='lattice'),
+                interpreter_comparison=errors,
+                reconstruction=('not_applicable_non_imaging' if acquisition.encoding_kind == 'non_imaging'
+                                else 'not_enabled_without_verified_encoding_profile'),
+                hardware='not_checked')
+            files = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                     for path in sorted(report_dir.iterdir()) if path.is_file()}
+            report['diagnostic_files_sha256'] = files
+            (report_dir / 'acquisition.json').write_text(
+                json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+            require(hashlib.sha256(source.read_bytes()).hexdigest() == events.execution_sha256,
+                    'Legacy execution changed during Koma simulation')
+            require(stop_path is None or not Path(stop_path).exists(), 'Legacy Koma acquisition cancelled')
+            report_dir.replace(report_target)
+    except Exception:
+        if raw_published:
+            (raw / 'raw.npy').unlink(missing_ok=True)
+        raise
+    return report
 
 
 def _execution_reference(events):
