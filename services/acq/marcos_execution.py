@@ -138,6 +138,7 @@ class PreparedClient:
     _gate: _PacketGate
     _counts: tuple[int, ...]
     _used: bool = False
+    adc_events: object | None = None
 
 
 def _native_client():
@@ -271,6 +272,7 @@ def prepare_client_snapshot(folder, config_path, output, *, stop_path=None, clie
     settings = LegacySettings.read(config_path)
     program, events, snapshot = compile_snapshot(folder, settings.profile)
     prepared = prepare_client(program, settings, client_factory=client_factory)
+    prepared.adc_events = events
     check_stop()
     report = dict(prepared.report, execution_sha256=snapshot['execution_sha256'],
                   template_id=snapshot['template_id'], protocol_id=snapshot['protocol_id'],

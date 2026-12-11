@@ -1,8 +1,13 @@
 """Device-neutral acquired samples for full Cartesian planes and offline volumes."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
 import re
+import tempfile
 
 import numpy as np
 
@@ -12,6 +17,10 @@ from sequence_backend.slice_geometry import orthogonal_encoding_frame
 
 TRAJECTORY_CONVENTION = 'logical_xyz_cycles_per_m_times_encoded_fov_m'
 PHASE_CONVENTION = 'adc_demodulated_complex'
+RAW_RECEIVER_PHASE_CONVENTION = 'raw_receiver_iq_unverified'
+PHASE_CONVENTIONS = {PHASE_CONVENTION, RAW_RECEIVER_PHASE_CONVENTION}
+ACQUISITION_DATA_SCHEMA_VERSION = 1
+PROTON_GAMMA_HZ_PER_T = 42.5774688e6
 NATIVE_GRE2D_MRD_PROFILE = 'native_gre2d_full_cartesian_mrd_v1'
 TRAJECTORY_SOURCES = {'koma_simulated', 'nominal_execution', 'measured', 'analytic_fixture'}
 
@@ -43,6 +52,275 @@ class AcquisitionData:
     trajectory_source: str
     system: AcquisitionSystem
     encoding_kind: str = 'cartesian'
+    channel_names: tuple[str, ...] = ()
+    adc_frequency_hz: np.ndarray | None = None
+    adc_phase_rad: np.ndarray | None = None
+
+    def __post_init__(self):
+        names = tuple(self.channel_names)
+        signal = np.asarray(self.signal)
+        if not names:
+            count = signal.shape[1] if signal.ndim == 3 else 0
+            names = tuple(f'rx{i}' for i in range(count))
+        object.__setattr__(self, 'channel_names', names)
+        nread = np.asarray(self.adc_event_ids).size
+        if self.adc_frequency_hz is None:
+            object.__setattr__(self, 'adc_frequency_hz', np.zeros(nread, dtype=float))
+        else:
+            object.__setattr__(self, 'adc_frequency_hz', np.asarray(self.adc_frequency_hz, dtype=float))
+        if self.adc_phase_rad is None:
+            object.__setattr__(self, 'adc_phase_rad', np.zeros(nread, dtype=float))
+        else:
+            object.__setattr__(self, 'adc_phase_rad', np.asarray(self.adc_phase_rad, dtype=float))
+
+
+def build_acquisition_data(
+    events,
+    *,
+    backend,
+    signal,
+    logical_to_scanner,
+    position_m,
+    phase_convention,
+    trajectory_source,
+    system,
+    encoding_kind='unclassified',
+    trajectory=None,
+    sample_times_s=None,
+    adc_event_ids=None,
+    labels=None,
+    dwell_s=None,
+    channel_names=None,
+    adc_frequency_hz=None,
+    adc_phase_rad=None,
+):
+    """Build the shared device-neutral object and align it to one ADC plan.
+
+    Koma supplies its simulated trajectory/timestamps explicitly. MaRCoS uses
+    the nominal ADC event table because its current RX0 protocol does not
+    return measured trajectory or hardware sample timestamps.
+    """
+    counts = np.asarray(events.counts, dtype=np.int64)
+    require(counts.ndim == 1 and counts.size > 0 and np.all(counts > 0)
+            and np.all(counts == counts[0]), 'AcquisitionData requires equal ADC readout lengths')
+    nread, nsample = len(counts), int(counts[0])
+    data = np.asarray(signal)
+    require(data.ndim == 3 and data.shape[0] == nread and data.shape[2] == nsample
+            and data.dtype.kind == 'c', 'Invalid complex signal for AcquisitionData')
+    if trajectory is None:
+        trajectory = np.asarray(events.trajectory_cycles_m, dtype=float).reshape(nread, nsample, 3)
+    if sample_times_s is None:
+        sample_times_s = np.asarray(events.sample_times_s, dtype=float).reshape(nread, nsample)
+    if adc_event_ids is None:
+        adc_event_ids = np.asarray(events.block_ids, dtype=np.int64)
+    if labels is None:
+        labels = events.labels
+    if dwell_s is None:
+        dwell_s = np.asarray(events.dwell_s, dtype=float)
+    if adc_frequency_hz is None:
+        adc_frequency_hz = np.asarray(events.frequency_hz, dtype=float)
+    if adc_phase_rad is None:
+        adc_phase_rad = np.asarray(events.phase_rad, dtype=float)
+    frame = np.asarray(logical_to_scanner, dtype=float)
+    position = np.asarray(position_m, dtype=float)
+    require(frame.shape == (3, 3) and np.all(np.isfinite(frame)),
+            'Invalid logical-to-scanner frame')
+    require(position.shape == (3,) and np.all(np.isfinite(position)),
+            'Invalid scanner position')
+    require(isinstance(system, AcquisitionSystem), 'Missing acquisition system information')
+    require(isinstance(backend, str) and backend.strip(), 'Missing acquisition backend')
+    require(phase_convention in PHASE_CONVENTIONS, 'Unknown acquisition phase convention')
+    require(trajectory_source in TRAJECTORY_SOURCES, 'Unknown trajectory source')
+    names = tuple(channel_names) if channel_names is not None else ()
+    acquisition = AcquisitionData(
+        execution_sha256=events.execution_sha256,
+        backend=backend,
+        signal=data,
+        trajectory=np.asarray(trajectory, dtype=float),
+        sample_times_s=np.asarray(sample_times_s, dtype=float),
+        adc_event_ids=np.asarray(adc_event_ids, dtype=np.int64),
+        labels={key: np.asarray(value, dtype=np.int64) for key, value in labels.items()},
+        dwell_s=np.asarray(dwell_s, dtype=float),
+        logical_to_scanner=frame,
+        position_m=position,
+        phase_convention=phase_convention,
+        trajectory_source=trajectory_source,
+        system=system,
+        encoding_kind=encoding_kind,
+        channel_names=names,
+        adc_frequency_hz=np.asarray(adc_frequency_hz, dtype=float),
+        adc_phase_rad=np.asarray(adc_phase_rad, dtype=float),
+    )
+    validate_event_alignment(acquisition, events)
+    return acquisition
+
+
+def nominal_acquisition_geometry(snapshot):
+    """Return the best declared logical frame and centre without inventing patient geometry.
+
+    The grid audit can establish an encoding frame, not a patient position. A
+    compiled FOV prescription is used only when its execution identity matches.
+    """
+    validation = snapshot.get('validation', {})
+    positioned = validation.get('fov_position')
+    if positioned is not None:
+        require(isinstance(positioned, dict)
+                and positioned.get('execution_sha256') == snapshot.get('execution_sha256')
+                and positioned.get('status') in (
+                    'passed_oblique_rf_adc_fov_offline', 'passed_orthogonal_rf_adc_fov'),
+                'Invalid or stale Pulseq FOV prescription')
+        frame = np.asarray(positioned.get('logical_to_scanner'), dtype=float)
+        position = np.asarray(positioned.get('center_scanner_m'), dtype=float)
+        scope = 'compiled Pulseq FOV prescription; patient position not independently measured'
+    else:
+        grid = validation.get('grid')
+        position = np.zeros(3, dtype=float)
+        if isinstance(grid, dict) and grid.get('status') == 'passed_grid_only':
+            if grid.get('profile') == ORIENTED_PROFILE:
+                frame = orthogonal_encoding_frame(grid)
+            else:
+                sign_y = grid.get('lin_to_scanner_y_sign')
+                matrix = validation.get('metadata', {}).get('encoded_matrix')
+                nz = int(matrix[2]) if isinstance(matrix, (tuple, list)) and len(matrix) == 3 else 1
+                sign_z = (sign_y if nz == 1
+                          else grid.get('par_to_scanner_z_sign', sign_y))
+                require(sign_y in (-1, 1) and sign_z in (-1, 1),
+                        'Invalid aligned Pulseq grid orientation')
+                frame = np.diag([1.0, float(sign_y), float(sign_z)])
+            scope = 'Pulseq ADC grid frame; no measured patient position'
+        else:
+            frame = np.eye(3)
+            scope = 'identity coordinate placeholder; no validated scanner geometry supplied'
+    require(frame.shape == (3, 3) and np.all(np.isfinite(frame))
+            and position.shape == (3,) and np.all(np.isfinite(position)),
+            'Invalid Pulseq acquisition geometry')
+    return frame, position, scope
+
+
+def classify_snapshot_encoding(snapshot, events):
+    """Classify only an independently grid-audited Cartesian execution."""
+    validation = snapshot.get('validation', {})
+    grid = validation.get('grid')
+    if (isinstance(grid, dict) and grid.get('status') == 'passed_grid_only'
+            and 'LIN' in events.labels):
+        return 'cartesian'
+    trajectory = np.asarray(events.trajectory_cycles_m, dtype=float)
+    has_spatial = any(name in events.labels and np.any(np.asarray(events.labels[name]) != 0)
+                      for name in ('LIN', 'PAR', 'SLC', 'SEG'))
+    if not has_spatial and trajectory.size and float(np.max(np.abs(trajectory))) <= 1e-4:
+        return 'non_imaging'
+    return 'unclassified'
+
+
+def _acquisition_metadata(acquisition):
+    return dict(
+        schema_version=ACQUISITION_DATA_SCHEMA_VERSION,
+        execution_sha256=acquisition.execution_sha256,
+        backend=acquisition.backend,
+        encoding_kind=acquisition.encoding_kind,
+        logical_shape=list(np.asarray(acquisition.signal).shape),
+        logical_axes=['readout', 'channel', 'sample'],
+        channel_names=list(acquisition.channel_names),
+        phase_convention=acquisition.phase_convention,
+        trajectory_source=acquisition.trajectory_source,
+        trajectory_units='cycles/m, scanner XYZ',
+        sample_time_units='seconds, sequence-relative ADC sample centres',
+        dwell_units='seconds',
+        position_units='metres, scanner XYZ',
+        label_names=sorted(acquisition.labels),
+        adc_frequency_units='Hz',
+        adc_phase_units='radians',
+        system=asdict(acquisition.system),
+    )
+
+
+def save_acquisition_data_npz(path, acquisition):
+    """Atomically serialize the shared AcquisitionData contract without pickle.
+
+    The legacy raw.npy file remains a separate MRI4ALL compatibility artifact.
+    This NPZ is the complete, backend-neutral representation used by new code.
+    """
+    require(isinstance(acquisition, AcquisitionData), 'Expected AcquisitionData')
+    path = Path(path)
+    require(path.parent.is_dir() and not path.parent.is_symlink()
+            and not path.exists() and not path.is_symlink(),
+            'AcquisitionData output must be new in an existing regular directory')
+    metadata = _acquisition_metadata(acquisition)
+    arrays = dict(
+        metadata_json=np.asarray(json.dumps(metadata, sort_keys=True, allow_nan=False)),
+        signal=np.asarray(acquisition.signal),
+        trajectory=np.asarray(acquisition.trajectory, dtype=np.float64),
+        sample_times_s=np.asarray(acquisition.sample_times_s, dtype=np.float64),
+        adc_event_ids=np.asarray(acquisition.adc_event_ids, dtype=np.int64),
+        dwell_s=np.asarray(acquisition.dwell_s, dtype=np.float64),
+        adc_frequency_hz=np.asarray(acquisition.adc_frequency_hz, dtype=np.float64),
+        adc_phase_rad=np.asarray(acquisition.adc_phase_rad, dtype=np.float64),
+        logical_to_scanner=np.asarray(acquisition.logical_to_scanner, dtype=np.float64),
+        position_m=np.asarray(acquisition.position_m, dtype=np.float64),
+    )
+    for name, values in acquisition.labels.items():
+        require(isinstance(name, str) and name and name.replace('_', '').isalnum(),
+                'Invalid Pulseq label name for AcquisitionData serialization')
+        arrays['label_' + name] = np.asarray(values, dtype=np.int64)
+    with tempfile.TemporaryDirectory(prefix='.acquisition-data-', dir=path.parent) as tmp:
+        candidate = Path(tmp) / path.name
+        with candidate.open('wb') as stream:
+            np.savez_compressed(stream, **arrays)
+            stream.flush()
+            os.fsync(stream.fileno())
+        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        candidate.replace(path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return dict(path=path.name, sha256=digest, schema_version=ACQUISITION_DATA_SCHEMA_VERSION,
+                logical_shape=metadata['logical_shape'], logical_axes=metadata['logical_axes'],
+                channel_names=metadata['channel_names'],
+        phase_convention=metadata['phase_convention'],
+                trajectory_source=metadata['trajectory_source'])
+
+
+def load_acquisition_data_npz(path):
+    """Load the shared NPZ representation with pickle disabled."""
+    path = Path(path)
+    require(path.is_file() and not path.is_symlink(), 'Missing or unsafe AcquisitionData NPZ')
+    with np.load(path, allow_pickle=False) as archive:
+        metadata = json.loads(str(archive['metadata_json'].item()))
+        require(metadata.get('schema_version') == ACQUISITION_DATA_SCHEMA_VERSION,
+                'Unsupported AcquisitionData schema version')
+        labels = {name[6:]: archive[name].copy()
+                  for name in archive.files if name.startswith('label_')}
+        require(sorted(labels) == sorted(metadata.get('label_names', [])),
+                'AcquisitionData label manifest mismatch')
+        system = AcquisitionSystem(**metadata['system'])
+        acquisition = AcquisitionData(
+            execution_sha256=metadata['execution_sha256'],
+            backend=metadata['backend'],
+            signal=archive['signal'].copy(),
+            trajectory=archive['trajectory'].copy(),
+            sample_times_s=archive['sample_times_s'].copy(),
+            adc_event_ids=archive['adc_event_ids'].copy(),
+            labels=labels,
+            dwell_s=archive['dwell_s'].copy(),
+            adc_frequency_hz=archive['adc_frequency_hz'].copy(),
+            adc_phase_rad=archive['adc_phase_rad'].copy(),
+            logical_to_scanner=archive['logical_to_scanner'].copy(),
+            position_m=archive['position_m'].copy(),
+            phase_convention=metadata['phase_convention'],
+            trajectory_source=metadata['trajectory_source'],
+            system=system,
+            encoding_kind=metadata['encoding_kind'],
+            channel_names=tuple(metadata['channel_names']),
+        )
+    require(list(acquisition.signal.shape) == metadata['logical_shape']
+            and metadata['logical_axes'] == ['readout', 'channel', 'sample']
+            and len(acquisition.channel_names) == acquisition.signal.shape[1]
+            and np.asarray(acquisition.adc_frequency_hz).shape == (acquisition.signal.shape[0],)
+            and np.asarray(acquisition.adc_phase_rad).shape == (acquisition.signal.shape[0],),
+            'AcquisitionData signal/channel/offset manifest mismatch')
+    return acquisition
 
 
 def audit_acquisition_grid(k_scanner, metadata, directions, labels, grid=None, *, prescribed_frame=None):
@@ -272,6 +550,10 @@ def validate_event_alignment(a, events):
     require(a.encoding_kind in {'cartesian', 'non_imaging', 'unclassified'},
             'Unknown acquisition encoding kind')
     signal = np.asarray(a.signal)
+    require(len(a.channel_names) == (signal.shape[1] if signal.ndim == 3 else 0)
+            and len(set(a.channel_names)) == len(a.channel_names)
+            and all(isinstance(name, str) and name.strip() for name in a.channel_names),
+            'Invalid acquisition channel names')
     nread = len(events.block_ids)
     counts = np.asarray(events.counts)
     require(signal.ndim == 3 and signal.shape[0] == nread
@@ -282,6 +564,8 @@ def validate_event_alignment(a, events):
     trajectory = np.asarray(a.trajectory, dtype=float)
     times = np.asarray(a.sample_times_s, dtype=float)
     dwell = np.asarray(a.dwell_s, dtype=float)
+    frequency = np.asarray(a.adc_frequency_hz, dtype=float)
+    phase = np.asarray(a.adc_phase_rad, dtype=float)
     require(trajectory.shape == (nread, signal.shape[2], 3)
             and np.all(np.isfinite(trajectory)), 'Invalid acquired trajectory shape')
     require(times.shape == (nread, signal.shape[2]) and np.all(np.isfinite(times))
@@ -300,6 +584,11 @@ def validate_event_alignment(a, events):
                 f'Invalid acquired ADC label: {key}')
         np.testing.assert_array_equal(values, events.labels[key], err_msg=f'ADC label mismatch: {key}')
     np.testing.assert_allclose(dwell, events.dwell_s, atol=1e-9, rtol=0)
+    require(frequency.shape == phase.shape == (nread,)
+            and np.all(np.isfinite(frequency)) and np.all(np.isfinite(phase)),
+            'Invalid ADC frequency/phase offsets')
+    np.testing.assert_allclose(frequency, events.frequency_hz, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(phase, events.phase_rad, atol=1e-12, rtol=0)
     np.testing.assert_allclose(times.ravel(), events.sample_times_s, atol=1e-9, rtol=0)
     np.testing.assert_allclose(trajectory.reshape(-1, 3), events.trajectory_cycles_m,
                                atol=1e-4, rtol=0, err_msg='ADC trajectory/event mismatch')

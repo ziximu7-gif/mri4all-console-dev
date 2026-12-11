@@ -4,8 +4,11 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from common.acquisition_data import (AcquisitionData, AcquisitionSystem, PHASE_CONVENTION,
-                                     validate_acquisition, validate_event_alignment)
+from common.acquisition_data import (
+    AcquisitionData, AcquisitionSystem, PHASE_CONVENTION, RAW_RECEIVER_PHASE_CONVENTION,
+    build_acquisition_data, load_acquisition_data_npz, save_acquisition_data_npz,
+    validate_acquisition, validate_event_alignment,
+)
 from sequence_backend.adc_events import ADCEventTable
 from sequence_backend.registry import ImportRejected
 
@@ -50,7 +53,7 @@ def test_contract_and_event_alignment():
     validate_event_alignment(a,events)
 
 
-@pytest.mark.parametrize('bad', ['sha','duplicate','wrong_id','label','phase','time','dwell','nan','traj','par','source'])
+@pytest.mark.parametrize('bad', ['sha','duplicate','wrong_id','label','phase','time','dwell','nan','traj','par','source','frequency','phase_offset'])
 def test_reject_bad_contract_or_event_alignment(bad):
     s,a,e,*_ = fixture()
     if bad == 'sha': a = replace(a, execution_sha256='b'*64)
@@ -64,6 +67,8 @@ def test_reject_bad_contract_or_event_alignment(bad):
     if bad == 'traj': a.trajectory[0,0,0] += 1.
     if bad == 'par': a = replace(a, labels={**a.labels,'PAR':np.ones(2,dtype=int)})
     if bad == 'source': a = replace(a, trajectory_source='unknown')
+    if bad == 'frequency': a = replace(a, adc_frequency_hz=a.adc_frequency_hz + 1.)
+    if bad == 'phase_offset': a = replace(a, adc_phase_rad=a.adc_phase_rad + .1)
     with pytest.raises((AssertionError, ImportRejected)):
         validate_acquisition(a,s)
         validate_event_alignment(a,e)
@@ -89,3 +94,55 @@ def test_eight_channel_writer_without_koma(tmp_path):
             assert raw.active_channels == 8 and int(raw.channel_mask[0]) == 255
             np.testing.assert_array_equal(raw.data,a.signal[i].astype(np.complex64))
             assert raw.idx.kspace_encode_step_1 == lin[i]
+
+
+def test_shared_builder_accepts_nominal_hardware_iq_without_claiming_phase_verification():
+    snapshot, reference, events, *_ = fixture()
+    hardware = build_acquisition_data(
+        events, backend='t510', signal=reference.signal.copy(),
+        logical_to_scanner=reference.logical_to_scanner, position_m=np.zeros(3),
+        phase_convention=RAW_RECEIVER_PHASE_CONVENTION,
+        trajectory_source='nominal_execution',
+        system=AcquisitionSystem('MRI4ALL', 'T510 / MaRCoS Client', 9.39464, 400000000,
+                                 'nominal scanner frame', 'nominal ADC sample centres',
+                                 'raw receiver I/Q; not phase-calibrated'),
+        encoding_kind='cartesian', channel_names=('rx0',))
+    validate_event_alignment(hardware, events)
+    assert hardware.signal.shape == reference.signal.shape
+    assert hardware.trajectory_source == 'nominal_execution'
+    assert hardware.phase_convention == RAW_RECEIVER_PHASE_CONVENTION
+    with pytest.raises(ImportRejected, match='phase convention'):
+        validate_acquisition(hardware, snapshot)
+
+
+def test_acquisition_data_npz_round_trip(tmp_path):
+    snapshot, acquisition, events, *_ = fixture()
+    path = tmp_path / 'acquisition_data.npz'
+    metadata = save_acquisition_data_npz(path, acquisition)
+    loaded = load_acquisition_data_npz(path)
+    assert metadata['schema_version'] == 1
+    assert metadata['logical_shape'] == [2, 1, 8]
+    assert loaded.channel_names == ('rx0',)
+    assert loaded.system == acquisition.system
+    np.testing.assert_array_equal(loaded.signal, acquisition.signal)
+    np.testing.assert_array_equal(loaded.trajectory, acquisition.trajectory)
+    np.testing.assert_array_equal(loaded.sample_times_s, acquisition.sample_times_s)
+    np.testing.assert_array_equal(loaded.adc_event_ids, acquisition.adc_event_ids)
+    np.testing.assert_array_equal(loaded.labels['LIN'], acquisition.labels['LIN'])
+    validate_event_alignment(loaded, events)
+
+
+def test_nominal_geometry_uses_grid_frame_without_inventing_position():
+    from common.acquisition_data import nominal_acquisition_geometry
+    snapshot = {
+        'execution_sha256': 'a' * 64,
+        'validation': {
+            'metadata': {'encoded_matrix': [8, 2, 1]},
+            'grid': {'profile': 'aligned_full_cartesian_grid_v1',
+                     'status': 'passed_grid_only', 'lin_to_scanner_y_sign': -1},
+        },
+    }
+    frame, position, scope = nominal_acquisition_geometry(snapshot)
+    np.testing.assert_array_equal(frame, np.diag([1., -1., -1.]))
+    np.testing.assert_array_equal(position, np.zeros(3))
+    assert 'no measured patient position' in scope

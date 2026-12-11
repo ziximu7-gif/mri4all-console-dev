@@ -18,6 +18,11 @@ import tempfile
 
 import numpy as np
 
+from common.acquisition_data import (
+    AcquisitionSystem, RAW_RECEIVER_PHASE_CONVENTION, PROTON_GAMMA_HZ_PER_T,
+    build_acquisition_data, classify_snapshot_encoding, nominal_acquisition_geometry,
+    save_acquisition_data_npz,
+)
 from . import marcos_execution as bridge
 from .marcos_pulseq import require
 
@@ -153,6 +158,7 @@ def process_marcos_run(folder, scan_task, notify):
     request = None
     approval_id = None
     raw_metadata = None
+    acquisition_artifact = None
     messages = None
     def cancelled():
         return stop.exists() or stop.is_symlink() or helper.is_terminated()
@@ -228,6 +234,31 @@ def process_marcos_run(folder, scan_task, notify):
                                                    expected_machine_sha256=request.machine_code_sha256)
         check_stop()
         require(not messages.get('warnings'), 'Server reported warnings; acquisition not admitted')
+        events = getattr(prepared, 'adc_events', None)
+        require(events is not None, 'Prepared MaRCoS client is missing its exact ADC event table')
+        directions, position_m, geometry_scope = nominal_acquisition_geometry(snapshot)
+        larmor_mhz = float(prepared.program.profile.larmor_mhz)
+        require(np.isfinite(larmor_mhz) and larmor_mhz > 0, 'Invalid MaRCoS Larmor frequency')
+        b0_tesla = larmor_mhz * 1e6 / PROTON_GAMMA_HZ_PER_T
+        scanner = getattr(scan_task, 'system', None)
+        vendor = str(getattr(scanner, 'name', '') or '').strip()
+        model = str(getattr(scanner, 'model', '') or '').strip()
+        if not vendor or vendor.lower() == 'unknown':
+            vendor = 'MRI4ALL'
+        if not model or model.lower() == 'unknown':
+            model = 'T510 / MaRCoS Client'
+        system = AcquisitionSystem(
+            vendor, model, b0_tesla, int(round(larmor_mhz * 1e6)), geometry_scope,
+            'nominal Pulseq ADC sample centres; no hardware clock timestamps',
+            'T510 MaRCoS RX0 complex I/Q; no software phase/frequency correction; ADC offsets constrained to zero')
+        acquisition = build_acquisition_data(
+            events, backend='t510', signal=signal, logical_to_scanner=directions,
+            position_m=position_m, phase_convention=RAW_RECEIVER_PHASE_CONVENTION,
+            trajectory_source='nominal_execution', system=system,
+            encoding_kind=classify_snapshot_encoding(snapshot, events), channel_names=('rx0',))
+        acquisition_artifact = save_acquisition_data_npz(
+            folder/mri4all_taskdata.RAWDATA/'acquisition_data.npz', acquisition)
+        acquisition_artifact['path'] = 'rawdata/acquisition_data.npz'
         raw_metadata = _save_rx0(folder/mri4all_taskdata.RAWDATA/mri4all_scanfiles.RAWDATA,
                                  signal, tuple(map(int, prepared.program.adc_counts)))
         _write_record(output/'execution_result.json', dict(schema_version=1,
@@ -235,6 +266,9 @@ def process_marcos_run(folder, scan_task, notify):
             machine_code_sha256=request.machine_code_sha256, approval_id=approval_id,
             run_seq_attempted=True, reply_validated=True, server_messages=messages,
             actual_client_dwell_us=report['client_actual_rx_t_us'], rx0=raw_metadata,
+            acquisition_data=acquisition_artifact,
+            phase_convention=acquisition.phase_convention,
+            trajectory_source=acquisition.trajectory_source,
             mrd_published=False, reconstruction_performed=False))
         scan_task.pulseq.status = 'hardware_rx0_acquired'
         scan_task.journal.acquisition_end = helper.get_datetime()
@@ -248,7 +282,8 @@ def process_marcos_run(folder, scan_task, notify):
                 _write_record(output/'execution_result.json', dict(schema_version=1,
                     status='failed_or_execution_outcome_unknown' if attempted else 'request_failed_before_run_seq',
                     run_seq_attempted=attempted, approval_id=approval_id, automatic_retry=False,
-                    server_messages=messages, rx0=raw_metadata, mrd_published=False,
+                    server_messages=messages, rx0=raw_metadata,
+                    acquisition_data=acquisition_artifact, mrd_published=False,
                     reconstruction_performed=False))
             except Exception:
                 log.exception('Unable to persist hardware failure record')

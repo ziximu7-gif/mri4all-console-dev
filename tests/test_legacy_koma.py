@@ -126,7 +126,13 @@ def test_acquire_legacy_execution_publishes_mri4all_raw_and_other_report(tmp_pat
     assert report['scanner']['b0_tesla'] == pytest.approx(1.5)
     assert report['scanner']['frequency_source'] == 'legacy_default_1p5T'
     assert (other / 'koma' / 'acquisition.json').is_file()
-    assert (other / 'koma' / 'acquisition_data.npz').is_file()
+    acquisition_path = raw / 'acquisition_data.npz'
+    assert acquisition_path.is_file()
+    from common.acquisition_data import load_acquisition_data_npz
+    acquisition = load_acquisition_data_npz(acquisition_path)
+    assert acquisition.backend == 'koma'
+    assert acquisition.signal.shape == (1, 1, 4)
+    assert acquisition.phase_convention == 'adc_demodulated_complex'
 
 
 def test_hardware_rx0_wrapper_uses_same_shared_raw_writer(tmp_path):

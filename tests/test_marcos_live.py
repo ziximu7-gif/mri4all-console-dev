@@ -14,6 +14,8 @@ import pytest
 from services.acq import marcos_live as live
 from services.acq import marcos_execution as bridge
 from services.acq.marcos_pulseq import BridgeError, compile_nominal
+from common.acquisition_data import (RAW_RECEIVER_PHASE_CONVENTION,
+                                     load_acquisition_data_npz)
 from test_marcos_execution import WireFixture, factory, config_data
 from test_marcos_pulseq import seq
 
@@ -99,7 +101,8 @@ def queue_case(tmp_path, monkeypatch):
     _module(monkeypatch,'sequence_backend.snapshot',read_snapshot=lambda _:deepcopy(snap))
     profile = bridge.LegacySettings.read(acq).profile
     program = compile_nominal(zero_offsets(seq()),profile)
-    events = NS(block_ids=program.adc_block_ids,counts=program.adc_counts,
+    events = NS(execution_sha256=snap['execution_sha256'],
+        block_ids=program.adc_block_ids,counts=program.adc_counts,
         dwell_s=program.adc_dwell_ns*1e-9,frequency_hz=program.adc_frequency_hz,
         phase_rad=program.adc_phase_rad,sample_times_s=np.arange(program.readout_number)*25e-6,
         trajectory_cycles_m=np.zeros((program.readout_number,3)),labels={'LIN':np.array([0,1])})
@@ -182,6 +185,15 @@ def test_queue_device_free(queue_case, monkeypatch, scenario):
         assert rec['machine_code_sha256']==report['machine_code_sha256']
         raw=root/'rawdata/raw.npy'; assert bridge.sha(raw.read_bytes())==rec['rx0']['sha256']
         np.testing.assert_array_equal(np.load(raw,allow_pickle=False),np.arange(8)-1j*np.arange(8))
+        acq_path=root/'rawdata/acquisition_data.npz'
+        acq=load_acquisition_data_npz(acq_path)
+        assert rec['acquisition_data']['sha256'] == bridge.sha(acq_path.read_bytes())
+        assert acq.backend == 't510' and acq.signal.shape == (2,1,4)
+        assert acq.phase_convention == RAW_RECEIVER_PHASE_CONVENTION
+        assert acq.trajectory_source == 'nominal_execution'
+        assert acq.channel_names == ('rx0',)
+        np.testing.assert_array_equal(acq.signal.reshape(-1), np.load(raw, allow_pickle=False))
+        np.testing.assert_array_equal(acq.labels['LIN'], np.array([0,1]))
         assert wire.sent[0][4]=={'run_seq':(root/'other/marcos/machine_code.bin').read_bytes()}
 
 

@@ -18,8 +18,8 @@ import time
 import numpy as np
 
 from sequence_backend.library import validate_execution
-from common.acquisition_data import (AcquisitionData, AcquisitionSystem, PHASE_CONVENTION,
-                                     validate_event_alignment)
+from common.acquisition_data import (AcquisitionSystem, PHASE_CONVENTION,
+                                     build_acquisition_data, save_acquisition_data_npz)
 from common.koma_preview import (check_koma_preview_profile as check_profile,
                                  MAX_THROUGH_PLANE_PHASE_SPAN_RAD,
                                  SHARED_PHANTOM_NAME, SHARED_SAMPLING, SHARED_GEOMETRY_SCOPE,
@@ -212,7 +212,6 @@ def classify_legacy_encoding_kind(events, trajectory):
 
 def legacy_koma_acquisition_data(events, samples, *, b0_tesla=DEFAULT_LEGACY_B0_T):
     """Build the same logical RX0 data shape returned by the MaRCoS Client."""
-    from common.acquisition_data import validate_event_alignment
     samples = np.asarray(samples, dtype=float)
     nread = len(events.block_ids)
     counts = np.asarray(events.counts, dtype=np.int64)
@@ -223,28 +222,18 @@ def legacy_koma_acquisition_data(events, samples, *, b0_tesla=DEFAULT_LEGACY_B0_
     trajectory = samples[:, 1:4].reshape(nread, nx, 3)
     times = samples[:, 0].reshape(nread, nx)
     encoding_kind = classify_legacy_encoding_kind(events, trajectory.reshape(-1, 3))
-    acquisition = AcquisitionData(
-        execution_sha256=events.execution_sha256,
-        backend='koma',
-        signal=signal,
-        trajectory=trajectory,
-        sample_times_s=times,
-        adc_event_ids=np.asarray(events.block_ids, dtype=np.int64),
-        labels={key: np.asarray(value, dtype=np.int64) for key, value in events.labels.items()},
-        dwell_s=np.asarray(events.dwell_s, dtype=float),
-        logical_to_scanner=np.eye(3),
-        position_m=np.zeros(3),
-        phase_convention=PHASE_CONVENTION,
-        trajectory_source='koma_simulated',
+    acquisition = build_acquisition_data(
+        events, backend='koma', signal=signal, trajectory=trajectory, sample_times_s=times,
+        logical_to_scanner=np.eye(3), position_m=np.zeros(3),
+        phase_convention=PHASE_CONVENTION, trajectory_source='koma_simulated',
         system=AcquisitionSystem(
             'KomaMRI', 'CPU Bloch simulation 0.15.0', float(b0_tesla),
             int(round(PROTON_GAMMA_HZ_PER_T * float(b0_tesla))),
             'synthetic scanner frame only; not patient geometry',
             'no measured clock; sequence elapsed seconds',
             f'KomaMRI Bloch at B0={float(b0_tesla):.9g} T, native ADC phase and verified ADC frequency compensation'),
-        encoding_kind=encoding_kind,
+        encoding_kind=encoding_kind, channel_names=('rx0',),
     )
-    validate_event_alignment(acquisition, events)
     return acquisition
 
 
@@ -311,13 +300,9 @@ def acquire_legacy_execution(execution, raw_directory, other_directory, *,
                 events, samples, b0_tesla=larmor_profile['b0_tesla'])
             phantom = summarize_phantom(
                 np.loadtxt(worker / 'phantom_spins.tsv', ndmin=2), info['spins'], sampling='lattice')
-            label_arrays = {f'label_{key}': np.asarray(value, dtype=np.int64)
-                            for key, value in acquisition.labels.items()}
-            np.savez_compressed(report_dir / 'acquisition_data.npz',
-                                trajectory=acquisition.trajectory,
-                                sample_times_s=acquisition.sample_times_s,
-                                adc_event_ids=acquisition.adc_event_ids,
-                                dwell_s=acquisition.dwell_s, **label_arrays)
+            acquisition_artifact = save_acquisition_data_npz(
+                raw / 'acquisition_data.npz', acquisition)
+            acquisition_artifact['path'] = 'rawdata/acquisition_data.npz'
             keep = ('koma.log', 'koma_info.txt', 'adc_samples.tsv', 'adc_events.tsv',
                     'adc_labels.tsv', 'adc_slices.tsv', 'rf_centers.tsv', 'phantom_spins.tsv')
             for name in keep:
@@ -349,7 +334,8 @@ def acquire_legacy_execution(execution, raw_directory, other_directory, *,
                     sample_times_units='seconds', trajectory_units='cycles/m, scanner XYZ',
                     labels={key: value.tolist() for key, value in acquisition.labels.items()},
                     phase_convention=acquisition.phase_convention,
-                    trajectory_source=acquisition.trajectory_source),
+                    trajectory_source=acquisition.trajectory_source,
+                    artifact=acquisition_artifact),
                 worker=info,
                 phantom=phantom,
                 runtime_request=dict(threads=threads, timeout_s=timeout_s, phantom_sampling='lattice'),
@@ -369,6 +355,7 @@ def acquire_legacy_execution(execution, raw_directory, other_directory, *,
     except Exception:
         if raw_published:
             (raw / 'raw.npy').unlink(missing_ok=True)
+        (raw / 'acquisition_data.npz').unlink(missing_ok=True)
         raise
     return report
 
@@ -413,23 +400,22 @@ def koma_acquisition_data(snapshot, directions, samples, adc, events, *, positio
     require(np.all(events.counts == nx), 'Unequal ADC readout lengths')
     np.testing.assert_array_equal(adc[:, 0], events.block_ids)
     np.testing.assert_array_equal(adc[:, 5], events.labels['LIN'])
-    data = AcquisitionData(
-        execution_sha256=snapshot['execution_sha256'], backend='koma',
+    data = build_acquisition_data(
+        events, backend='koma',
         signal=(samples[:, 4] + 1j*samples[:, 5]).reshape(n, 1, nx),
         trajectory=samples[:, 1:4].reshape(n, nx, 3),
         sample_times_s=samples[:, 0].reshape(n, nx),
-        adc_event_ids=adc[:, 0].astype(np.int64), labels=events.labels,
-        dwell_s=adc[:, 2], logical_to_scanner=directions,
+        adc_event_ids=adc[:, 0].astype(np.int64), labels=events.labels, dwell_s=adc[:, 2],
+        adc_frequency_hz=adc[:, 3], adc_phase_rad=adc[:, 4],
+        logical_to_scanner=directions,
         position_m=np.zeros(3) if position_m is None else np.asarray(position_m,dtype=float),
         phase_convention=PHASE_CONVENTION, trajectory_source='koma_simulated',
         system=AcquisitionSystem('KomaMRI', 'CPU Bloch preview 0.15.0', 1.5,
             int(round(42.5774688e6 * 1.5)), geometry_scope,
             'no measured clock; sequence elapsed seconds in adc_samples.tsv',
             ('KomaMRI Bloch, native ADC phase and worker ADC frequency compensation'
-             if positioned is not None else 'KomaMRI Bloch, native ADC phase compensation; no additional correction')))
-    # compare_interpreters has already checked the actual Koma LIN and block
-    # IDs; all other label states come from the verified final execution.
-    validate_event_alignment(data, events)
+             if positioned is not None else 'KomaMRI Bloch, native ADC phase compensation; no additional correction')),
+        encoding_kind='cartesian', channel_names=('rx0',))
     return data
 
 
@@ -673,6 +659,8 @@ def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900,
         phantom['file_sha256'] = hashlib.sha256(phantom_path.read_bytes()).hexdigest()
         acquisition = koma_acquisition_data(snapshot, directions, samples, adc, reference['events'],
             position_m=position, geometry_scope=geometry_scope, allow_oblique=oblique_preview)
+        acquisition_artifact = save_acquisition_data_npz(out / 'acquisition_data.npz', acquisition)
+        acquisition_artifact['path'] = 'rawdata/acquisition_data.npz'
         mrd_report = write_mrd(out / 'acquisition.mrd', snapshot, acquisition)
         require(read_snapshot(snapshot_directory) == snapshot, 'Task snapshot changed during acquisition')
         require(stop_path is None or not Path(stop_path).exists(), 'Koma acquisition cancelled')
@@ -683,6 +671,7 @@ def acquire(snapshot_directory, raw_directory, *, stop_path=None, timeout_s=900,
                              'phantom_sampling': phantom, 'through_plane_phase_span_bound_rad': phase_span},
                       runtime_request={'sampling': worker_sampling, 'threads': threads, 'timeout_s': timeout_s},
                       worker=info, interpreter_comparison=errors, mrd=mrd_report,
+                      acquisition_data=acquisition_artifact,
                       reconstruction='not_run', hardware='not_checked')
         if shared:
             report['model'].update(slice_geometry=geometry,
@@ -701,7 +690,7 @@ VOLUME_SAMPLING = 'volume_water'
 VOLUME_GEOMETRY_SCOPE = 'synthetic native centred slab; not patient geometry'
 VOLUME_RAW_FILES = ('adc_samples.tsv', 'adc_events.tsv', 'adc_slices.tsv',
                     'adc_partitions.tsv', 'rf_centers.tsv', 'phantom_spins.tsv',
-                    'koma_info.txt', 'koma.log', 'acquisition.mrd')
+                    'koma_info.txt', 'koma.log', 'acquisition.mrd', 'acquisition_data.npz')
 
 
 def audit_volume_preview(execution):
@@ -828,6 +817,8 @@ def acquire_volume(execution, raw_directory, *, stop_path=None, timeout_s=900, t
             raise
         require(info == _volume_worker_info(out) and info['threads'] == threads, 'Volume worker info mismatch')
         a, errors, phantom = _volume_worker_data(ctx, events, out, info)
+        acquisition_artifact = save_acquisition_data_npz(out/'acquisition_data.npz', a)
+        acquisition_artifact['path'] = 'rawdata/acquisition_data.npz'
         mrd = write_mrd(out/'acquisition.mrd', ctx, a, events=events)
         files = _volume_files(out)
         require(mrd['sha256'] == files['acquisition.mrd'], 'Volume MRD bytes changed')
@@ -836,7 +827,7 @@ def acquire_volume(execution, raw_directory, *, stop_path=None, timeout_s=900, t
             julia_version='1.13.4', koma_version='0.15.0',
             runtime_request=dict(sampling=VOLUME_SAMPLING, threads=threads, timeout_s=timeout_s),
             worker=info, slab_geometry=slab, phantom=phantom, interpreter_comparison=errors,
-            files_sha256=files, mrd=mrd)
+            acquisition_data=acquisition_artifact, files_sha256=files, mrd=mrd)
         (out/'acquisition.json').write_text(json.dumps(report, indent=2, allow_nan=False)+'\n', encoding='utf-8')
         require(hashlib.sha256(source.read_bytes()).hexdigest() == ctx['execution_sha256'], 'Volume execution changed')
         require(stop_path is None or not Path(stop_path).exists(), 'Koma acquisition cancelled')
@@ -869,5 +860,10 @@ def verify_volume_bundle(execution, raw_directory, ctx, events, report):
     a, errors, phantom = _volume_worker_data(ctx, events, raw, info)
     require(errors == report['interpreter_comparison'] and phantom == report['phantom'],
             'Volume acquisition audit mismatch')
+    from common.acquisition_data import load_acquisition_data_npz
+    stored = load_acquisition_data_npz(raw/'acquisition_data.npz')
+    np.testing.assert_array_equal(stored.signal, a.signal)
+    np.testing.assert_array_equal(stored.trajectory, a.trajectory)
+    np.testing.assert_array_equal(stored.sample_times_s, a.sample_times_s)
     require(_volume_files(raw) == report['files_sha256'], 'Volume raw data changed during audit')
     return a
